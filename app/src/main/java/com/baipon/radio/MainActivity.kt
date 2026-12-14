@@ -11,6 +11,7 @@ import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.net.Uri
 import android.os.Bundle
 import android.util.Log
 import android.view.View
@@ -58,6 +59,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var controllerFuture: ListenableFuture<MediaController>
     private var mediaControllerInitialized = false
     private val mainScope = MainScope()
+    private var webPlayerReady = false
+    private var stationLoadJob: Job? = null
+    private var playWhenStationReady = true
 
     // MDUI 风格错误页面
     private fun getErrorHtmlContent(): String {
@@ -113,7 +117,10 @@ class MainActivity : AppCompatActivity() {
 
 
             mainScope.launch {
-                ensureMediaControllerConnected {
+                stationLoadJob?.cancel()
+                playWhenStationReady = true
+                stationLoadJob = launch stationLoad@{
+                    val controller = awaitMediaController() ?: return@stationLoad
                     val metadataBuilder = MediaMetadata.Builder()
                         .setTitle(stationName)
                         .setArtist(getString(R.string.app_name))
@@ -124,13 +131,14 @@ class MainActivity : AppCompatActivity() {
                                 val url = URL(logoUrl)
                                 val connection = url.openConnection()
                                 connection.connectTimeout = 5000
-                                connection.doInput = true
-                                val inputStream = connection.getInputStream()
-                                android.graphics.BitmapFactory.decodeStream(inputStream)
+                                connection.readTimeout = 5000
+                                connection.getInputStream().use(android.graphics.BitmapFactory::decodeStream)
                             }
                             if (bitmap != null) {
                                 metadataBuilder.setArtworkData(bitmap.toByteArray(), 1)
                             }
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             Log.d("BaiponBridge", "加载 Logo 失败: ${e.message}")
                         }
@@ -141,6 +149,7 @@ class MainActivity : AppCompatActivity() {
                     // --- 2. 核心修改：动态判定 MediaItem 类型 ---
                     val mediaItemBuilder = MediaItem.Builder()
                         .setUri(finalUrl)
+                        .setMediaId(streamUrl)
                         .setMediaMetadata(metadata)
 
                     // 判定逻辑：如果是 m3u8 或是你特定的 API 地址（可能隐藏了后缀），强制指定 HLS
@@ -159,12 +168,10 @@ class MainActivity : AppCompatActivity() {
                     val mediaItem = mediaItemBuilder.build()
 
                     // --- 3. 执行播放 (建议先 stop 确保状态干净) ---
-                    mediaController?.let { controller ->
-                        controller.stop()
-                        controller.setMediaItem(mediaItem)
-                        controller.prepare()
-                        controller.play()
-                    }
+                    ensureActive()
+                    controller.setMediaItem(mediaItem)
+                    controller.playWhenReady = playWhenStationReady
+                    controller.prepare()
 
                     Log.d("BaiponBridge", "播放指令已发送 - 名称: $stationName")
                 }
@@ -179,10 +186,20 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun pauseStream() {
-            Log.d("BaiponBridge", "pauseStream 被调用")
+        fun toggleStream() {
             mainScope.launch {
-                mediaController?.pause()
+                if (stationLoadJob?.isActive == true) {
+                    playWhenStationReady = !playWhenStationReady
+                    return@launch
+                }
+                val controller = mediaController ?: return@launch
+                if (controller.currentMediaItem == null) return@launch
+                if (controller.playWhenReady && controller.playbackState in listOf(Player.STATE_BUFFERING, Player.STATE_READY)) {
+                    controller.pause()
+                } else {
+                    if (controller.playbackState == Player.STATE_IDLE) controller.prepare()
+                    controller.play()
+                }
             }
         }
     }
@@ -193,17 +210,15 @@ class MainActivity : AppCompatActivity() {
         return stream.toByteArray()
     }
 
-    private suspend fun ensureMediaControllerConnected(action: suspend () -> Unit) {
-        return withContext(Dispatchers.Main) {
-            if (mediaController != null) {
-                action()
-            } else if (!mediaControllerInitialized) {
-                connectMediaController()
-                delay(500)
-                if (mediaController != null) {
-                    action()
-                }
-            }
+    private suspend fun awaitMediaController(): MediaController? {
+        mediaController?.let { return it }
+        connectMediaController()
+        val future = controllerFuture
+        return suspendCancellableCoroutine { continuation ->
+            future.addListener({
+                val controller = runCatching { future.get() }.getOrNull()
+                continuation.resumeWith(Result.success(controller))
+            }, ContextCompat.getMainExecutor(this))
         }
     }
 
@@ -310,7 +325,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         connectMediaController()
-        startPlayStateObserver()
+        syncWebPlayback()
     }
 
     private fun connectMediaController() {
@@ -328,14 +343,17 @@ class MainActivity : AppCompatActivity() {
                 Log.d("BaiponBridge", "MediaController 连接成功")
 
                 mediaController?.addListener(object : Player.Listener {
-                    override fun onPlaybackStateChanged(playbackState: Int) {
-                        Log.d("BaiponBridge", "PlaybackState 改变: $playbackState")
-                    }
-
-                    override fun onIsPlayingChanged(isPlaying: Boolean) {
-                        Log.d("BaiponBridge", "isPlaying 改变: $isPlaying")
+                    override fun onEvents(player: Player, events: Player.Events) {
+                        if (events.containsAny(
+                                Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_PLAYBACK_STATE_CHANGED,
+                                Player.EVENT_PLAY_WHEN_READY_CHANGED, Player.EVENT_IS_PLAYING_CHANGED
+                            )
+                        ) {
+                            syncWebPlayback()
+                        }
                     }
                 })
+                syncWebPlayback()
 
             } catch (e: ExecutionException) {
                 Log.e("BaiponBridge", "MediaController 连接失败", e)
@@ -347,81 +365,38 @@ class MainActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun startPlayStateObserver() {
-        mainScope.launch {
-            var lastIsPlaying = false
-            var lastStation = ""
-            while (true) {
-                delay(200)
-                try {
-                    mediaController?.let { controller ->
-                        val isPlaying = controller.isPlaying
-                        val playbackState = controller.playbackState
-                        val mediaItem = controller.currentMediaItem
-                        val stationName = mediaItem?.mediaMetadata?.title?.toString() ?: ""
-
-                        if (lastIsPlaying != isPlaying || lastStation != stationName) {
-                            lastIsPlaying = isPlaying
-                            lastStation = stationName
-                            Log.d("BaiponBridge", "UI状态更新: isPlaying=$isPlaying, station=$stationName")
-
-                            myWebView.post {
-                                try {
-                                    val jsCode = when {
-                                        playbackState == Player.STATE_BUFFERING -> """
-                                        (function() {
-                                            var statusText = document.getElementById('play-status');
-                                            if(statusText) statusText.innerText = '${getString(R.string.status_buffering)}';
-                                            var masterBtn = document.getElementById('master-play-btn');
-                                            if(masterBtn) masterBtn.icon = 'pause';
-                                            var waveAnim = document.getElementById('playing-anim');
-                                            if(waveAnim) waveAnim.style.display = 'flex';
-                                        })();
-                                    """.trimIndent()
-                                        isPlaying -> """
-                                        (function() {
-                                            var statusText = document.getElementById('play-status');
-                                            if(statusText) statusText.innerText = '${getString(R.string.status_playing)}';
-                                            var masterBtn = document.getElementById('master-play-btn');
-                                            if(masterBtn) masterBtn.icon = 'pause';
-                                            var waveAnim = document.getElementById('playing-anim');
-                                            if(waveAnim) waveAnim.style.display = 'flex';
-                                        })();
-                                    """.trimIndent()
-                                        else -> """
-                                        (function() {
-                                            var statusText = document.getElementById('play-status');
-                                            if(statusText) statusText.innerText = '${getString(R.string.status_paused)}';
-                                            var masterBtn = document.getElementById('master-play-btn');
-                                            if(masterBtn) masterBtn.icon = 'play_arrow';
-                                            var waveAnim = document.getElementById('playing-anim');
-                                            if(waveAnim) waveAnim.style.display = 'none';
-                                        })();
-                                    """.trimIndent()
-                                    }
-                                    myWebView.evaluateJavascript(jsCode, null)
-                                } catch (e: Exception) {
-                                    Log.e("BaiponBridge", "更新UI失败: ${e.message}")
-                                }
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.e("BaiponBridge", "状态观察器异常: ${e.message}")
+    private fun syncWebPlayback() {
+        if (!webPlayerReady) return
+        val controller = mediaController ?: return
+        val item = controller.currentMediaItem ?: return
+        val url = item.mediaId.takeUnless { it == MediaItem.DEFAULT_MEDIA_ID }
+            ?: item.localConfiguration?.uri?.toString() ?: return
+        val name = item.mediaMetadata.title?.toString().orEmpty()
+        val state = when {
+            controller.isPlaying -> "playing"
+            controller.playWhenReady && controller.playbackState == Player.STATE_BUFFERING -> "buffering"
+            else -> "paused"
+        }
+        val (status, icon) = when (state) {
+            "playing" -> getString(R.string.status_playing) to "pause"
+            "buffering" -> getString(R.string.status_buffering) to "pause"
+            else -> getString(R.string.status_paused) to "play_arrow"
+        }
+        val quotedStatus = JSONObject.quote(status)
+        myWebView.evaluateJavascript("""
+            (function() {
+                if (typeof window.syncNativePlayback === 'function') {
+                    window.syncNativePlayback('$state', ${JSONObject.quote(url)}, ${JSONObject.quote(name)}, $quotedStatus);
+                    return;
                 }
-            }
-        }
-    }
-
-    override fun onStop() {
-        super.onStop()
-        try {
-            if (::controllerFuture.isInitialized && mediaControllerInitialized) {
-                mediaControllerInitialized = false
-            }
-        } catch (e: Exception) {
-            Log.w("BaiponBridge", "停止时出错", e)
-        }
+                var status = document.getElementById('play-status');
+                if (status) status.textContent = $quotedStatus;
+                var button = document.getElementById('master-play-btn');
+                if (button) button.icon = '$icon';
+                var wave = document.getElementById('playing-anim');
+                if (wave) wave.style.display = '${if (state == "playing") "flex" else "none"}';
+            })();
+        """.trimIndent(), null)
     }
 
     @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
@@ -436,7 +411,7 @@ class MainActivity : AppCompatActivity() {
             allowContentAccess = true
             mediaPlaybackRequiresUserGesture = false
             mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-            cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
+            cacheMode = WebSettings.LOAD_DEFAULT
         }
 
         myWebView.addJavascriptInterface(WebAppInterface(), "AndroidBridge")
@@ -522,6 +497,7 @@ class MainActivity : AppCompatActivity() {
             // 【新增】网页开始加载时，显示加载圈
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                webPlayerReady = false
                 loadingSpinner.visibility = View.VISIBLE
             }
 
@@ -622,90 +598,15 @@ class MainActivity : AppCompatActivity() {
                 `;
                 document.head.appendChild(style);
                 
-                // ========== 5. 全局变量 ==========
-                var currentStation = null;
-                
-                var activeItem = document.querySelector('.radio-item.active');
-                if (activeItem && activeItem.dataset.info) {
-                    try {
-                        currentStation = JSON.parse(activeItem.dataset.info);
-                        console.log('当前选中电台: ' + currentStation.name);
-                    } catch(e) {
-                        console.error('解析当前电台失败:', e);
-                    }
-                }
-                
-                // ========== 6. 保存原始函数 ==========
-                var originalPlay = window.play;
-                
-                // ========== 7. 覆盖 play 函数 ==========
-                window.play = function(s, el) {
-                    console.log('play 被调用: ' + (s && s.name));
-                    currentStation = s;
-                    
-                    // 调用原始play函数（更新网页UI）
-                    if (originalPlay && typeof originalPlay === 'function') {
-                        try {
-                            originalPlay(s, el);
-                        } catch(e) {
-                            console.error('原始play函数执行失败:', e);
-                        }
-                    }
-                    
-                    // 通知原生播放，让Media3播放同一个流
-                    if (window.AndroidBridge && window.AndroidBridge.playStream) {
-                        window.AndroidBridge.playStream(s.url, s.name, s.logo || "");
-                    }
-                };
-                
-                // ========== 8. 重新绑定播放按钮 ==========
+                // Media3 owns playback in the Android app.
                 var masterBtn = document.getElementById('master-play-btn');
-                if (masterBtn && !masterBtn._hasBridgeListener) {
-                    var newBtn = masterBtn.cloneNode(true);
-                    if (masterBtn.parentNode) {
-                        masterBtn.parentNode.replaceChild(newBtn, masterBtn);
-                        masterBtn = newBtn;
-                    }
-                    
+                if (masterBtn) {
                     masterBtn.onclick = function(e) {
                         e.preventDefault();
-                        e.stopPropagation();
-                        console.log('播放按钮被点击');
-                        
-                        if (window.AndroidBridge) {
-                            var statusText = document.getElementById('play-status');
-                            var isPlaying = statusText && (statusText.innerText === '${getString(R.string.status_playing)}' || statusText.innerText === '${getString(R.string.status_buffering)}');
-                            
-                            if (isPlaying) {
-                                console.log('调用暂停');
-                                window.AndroidBridge.pauseStream();
-                            } else {
-                                console.log('调用播放');
-                                if (currentStation) {
-                                    if (originalPlay && typeof originalPlay === 'function') {
-                                        var activeItem = document.querySelector('.radio-item.active');
-                                        originalPlay(currentStation, activeItem);
-                                    }
-                                } else {
-                                    var activeItem = document.querySelector('.radio-item.active');
-                                    if (activeItem && activeItem.dataset.info) {
-                                        try {
-                                            var station = JSON.parse(activeItem.dataset.info);
-                                            if (originalPlay && typeof originalPlay === 'function') {
-                                                originalPlay(station, activeItem);
-                                            }
-                                        } catch(e) {
-                                            console.error('解析电台失败:', e);
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        window.AndroidBridge.toggleStream();
                     };
-                    masterBtn._hasBridgeListener = true;
-                    console.log('播放按钮已重新绑定');
                 }
-                
+
                 // ========== 9. 确保收藏按钮可见 ==========
                 function ensureFavoriteButtonVisible() {
                     var favBtn = document.getElementById('fav-btn-main');
@@ -818,6 +719,8 @@ class MainActivity : AppCompatActivity() {
     """.trimIndent()
 
                 view?.evaluateJavascript(script, null)
+                webPlayerReady = view != null && Uri.parse(url.orEmpty()).host == Uri.parse(webUrl).host
+                syncWebPlayback()
             }
         }
 
