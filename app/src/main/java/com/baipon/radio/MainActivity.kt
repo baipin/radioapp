@@ -91,7 +91,6 @@ class MainActivity : AppCompatActivity() {
                 RadioScreen(library, playback, dark, stationGrid, fullScreen, ::selectStation, ::togglePlayback,
                     onFullScreenChange = { fullScreen = it },
                     onSettings = { startActivity(Intent(this, SettingsActivity::class.java)) },
-                    onCheckUpdate = { checkUpdate(isManual = true) },
                     radioAds = radioAds)
             }
         }
@@ -100,7 +99,7 @@ class MainActivity : AppCompatActivity() {
             if (!library.migrated) migrateWebStorage()
             library.refresh()
         }
-        if (savedInstanceState == null) checkUpdate(isManual = false)
+        if (savedInstanceState == null) checkUpdate()
         radioAds.updateConsent()
     }
 
@@ -247,11 +246,6 @@ class MainActivity : AppCompatActivity() {
         migrationView = null
     }
 
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        if (intent.getBooleanExtra("check_update", false)) checkUpdate(isManual = true)
-    }
-
     override fun onDestroy() {
         radioAds.dispose()
         releaseMigration()
@@ -261,9 +255,7 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private fun checkUpdate(isManual: Boolean) {
-        if (isManual) Toast.makeText(this, getString(R.string.checking_update), Toast.LENGTH_SHORT).show()
-
+    private fun checkUpdate() {
         val currentCode = try {
             val pInfo = packageManager.getPackageInfo(packageName, 0)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pInfo.longVersionCode else @Suppress("DEPRECATION") pInfo.versionCode.toLong()
@@ -287,15 +279,10 @@ class MainActivity : AppCompatActivity() {
                     if (isDestroyed || isFinishing) return@runOnUiThread
                     if (serverCode > currentCode) {
                         showUpdateDialog(serverName, updateLog, downloadUrl)
-                    } else if (isManual) {
-                        Toast.makeText(this, getString(R.string.already_latest), Toast.LENGTH_SHORT).show()
                     }
                 }
             } catch (e: Exception) {
                 e.printStackTrace()
-                if (isManual) runOnUiThread {
-                    Toast.makeText(this, getString(R.string.update_failed), Toast.LENGTH_SHORT).show()
-                }
             }
         }.start()
     }

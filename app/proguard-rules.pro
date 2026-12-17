@@ -19,3 +19,8 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Room creates WorkManager's generated database with reflection at app startup.
+-keep class androidx.work.impl.WorkDatabase_Impl {
+    public <init>();
+}

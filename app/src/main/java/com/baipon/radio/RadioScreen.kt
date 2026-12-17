@@ -59,7 +59,7 @@ private fun stationIndex(index: Int, hasAd: Boolean): Int =
 internal fun RadioScreen(
     library: RadioLibrary, playback: RadioPlayback, dark: Boolean, showGrid: Boolean, expanded: Boolean,
     onPlay: (Station) -> Unit, onToggle: () -> Unit, onFullScreenChange: (Boolean) -> Unit,
-    onSettings: () -> Unit, onCheckUpdate: () -> Unit, radioAds: RadioAds
+    onSettings: () -> Unit, radioAds: RadioAds
 ) {
     val scope = rememberCoroutineScope()
     val stations by remember(library) { derivedStateOf { library.stations } }
@@ -195,7 +195,6 @@ internal fun RadioScreen(
                                             }
                                             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                                                 RadioMenuItem(R.string.add_station, R.drawable.ic_add_24) { menu = false; editor = "" }
-                                                RadioMenuItem(R.string.btn_batch_import, R.drawable.ic_upload_24) { menu = false; importing = true }
                                                 RadioMenuItem(if (editMode) R.string.exit_edit else R.string.edit_mode,
                                                     R.drawable.ic_outline_edit_note_24) { menu = false; editMode = !editMode }
                                                 RadioMenuItem(if (dark) R.string.light_mode else R.string.dark_mode,
@@ -209,10 +208,6 @@ internal fun RadioScreen(
                                                     scope.launch {
                                                         if (library.refresh()) snackbar.showSnackbar(refreshedMessage)
                                                     }
-                                                }
-                                                RadioMenuItem(R.string.check_update, R.drawable.ic_upload_24) {
-                                                    menu = false
-                                                    onCheckUpdate()
                                                 }
                                                 if (radioAds.privacyOptionsRequired) {
                                                     RadioMenuItem(R.string.radio_ad_privacy, R.drawable.ic_policy_24) {
