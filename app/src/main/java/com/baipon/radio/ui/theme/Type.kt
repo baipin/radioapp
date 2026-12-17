@@ -32,3 +32,34 @@ val Typography = Typography(
     )
     */
 )
+
+internal val SettingsTypography = Typography.copy(
+    headlineSmall = Typography.headlineSmall.copy(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 25.sp,
+        lineHeight = 32.sp,
+        letterSpacing = 0.sp
+    ),
+    titleSmall = Typography.titleSmall.copy(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 14.sp,
+        lineHeight = 20.sp,
+        letterSpacing = 0.15.sp
+    ),
+    titleMedium = Typography.titleMedium.copy(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Medium,
+        fontSize = 16.sp,
+        lineHeight = 23.sp,
+        letterSpacing = 0.sp
+    ),
+    bodyMedium = Typography.bodyMedium.copy(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Normal,
+        fontSize = 14.sp,
+        lineHeight = 21.sp,
+        letterSpacing = 0.1.sp
+    )
+)

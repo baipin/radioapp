@@ -30,6 +30,7 @@ private val LightColorScheme = lightColorScheme(
 fun BaipinRadioTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     customAccent: Int? = null,
+    typography: androidx.compose.material3.Typography = Typography,
     content: @Composable () -> Unit
 ) {
     val colorScheme = remember(darkTheme, customAccent) {
@@ -37,7 +38,7 @@ fun BaipinRadioTheme(
         customAccent?.let { withAccent(base, it, darkTheme) } ?: base
     }
 
-    MaterialTheme(colorScheme = colorScheme, typography = Typography, content = content)
+    MaterialTheme(colorScheme = colorScheme, typography = typography, content = content)
 }
 
 private fun withAccent(base: ColorScheme, seed: Int, dark: Boolean): ColorScheme {

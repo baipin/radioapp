@@ -44,6 +44,23 @@ class PlaybackService : MediaSessionService(), MediaSessionService.Listener {
     override fun onCreate() {
         super.onCreate()
         RadioDiagnostics.event("playback_service_created")
+        try {
+            initializePlayback()
+        } catch (error: RuntimeException) {
+            handleStartupFailure(error)
+        } catch (error: LinkageError) {
+            handleStartupFailure(error)
+        }
+    }
+
+    private fun handleStartupFailure(error: Throwable) {
+        RadioDiagnostics.recordPlaybackStartupFailure(this, error)
+        // The controller receives no session and can reconnect after this instance is unbound.
+        stopSelf()
+    }
+
+    private fun initializePlayback() {
+        RadioDiagnostics.event("playback_player_initializing")
         val renderers = DefaultRenderersFactory(this).setEnableDecoderFallback(true)
         player = ExoPlayer.Builder(this, renderers)
             .setAudioAttributes(AudioAttributes.Builder()
@@ -96,11 +113,13 @@ class PlaybackService : MediaSessionService(), MediaSessionService.Listener {
                 }
             }
         })
+        RadioDiagnostics.event("playback_notification_initializing")
         setMediaNotificationProvider(DefaultMediaNotificationProvider.Builder(this).build().apply {
-            setSmallIcon(R.drawable.ic_launcher_foreground)
+            setSmallIcon(R.drawable.ic_radio_wave)
         })
         val openApp = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        RadioDiagnostics.event("playback_session_initializing")
         mediaSession = MediaSession.Builder(this, player)
             .setId("BaiponRadioSession")
             .setSessionActivity(openApp)
@@ -279,12 +298,18 @@ class PlaybackService : MediaSessionService(), MediaSessionService.Listener {
 
     override fun onDestroy() {
         RadioDiagnostics.event("playback_service_destroyed")
-        clearListener()
-        cancelRecovery()
-        mediaSession?.release()
-        mediaSession = null
-        player.release()
-        super.onDestroy()
+        try {
+            clearListener()
+            cancelRecovery()
+            mediaSession?.release()
+        } finally {
+            mediaSession = null
+            try {
+                if (::player.isInitialized) player.release()
+            } finally {
+                super.onDestroy()
+            }
+        }
     }
 
     companion object {

@@ -44,6 +44,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import com.baipon.radio.ui.theme.SettingsTypography
 import com.bumptech.glide.Glide
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -142,7 +143,7 @@ internal fun RadioScreen(
                 ModalDrawerSheet(drawerState = drawer, modifier = Modifier.width(304.dp)) {
                     Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
                         Text(stringResource(R.string.radio_categories), Modifier.padding(16.dp),
-                            style = MaterialTheme.typography.titleMedium)
+                            style = SettingsTypography.headlineSmall)
                         CategoryItem(stringResource(R.string.tab_all), filter == null && !favoriteOnly,
                             R.drawable.ic_radio_list) { chooseCategory() }
                         CategoryItem(stringResource(R.string.tab_favorites), favoriteOnly,
@@ -336,7 +337,8 @@ internal fun RadioScreen(
 
 @Composable
 private fun CategoryItem(label: String, selected: Boolean, icon: Int, onClick: () -> Unit) {
-    NavigationDrawerItem(label = { Text(label) }, selected = selected, onClick = onClick,
+    NavigationDrawerItem(label = { Text(label, style = SettingsTypography.titleMedium) },
+        selected = selected, onClick = onClick,
         icon = { RadioIcon(icon, null) }, modifier = Modifier.padding(vertical = 2.dp))
 }
 
@@ -527,15 +529,17 @@ private fun ImportDialog(onDismiss: () -> Unit, onImport: (List<Station>) -> Uni
 @Composable
 private fun categoryLabel(category: String): String {
     val locale = LocalConfiguration.current.locales[0]
-    val source = listOf("香港", "澳门", "内地", "台湾", "新加坡", "日韩", "国际", "网络音乐", "欧洲", "美国")
+    val source = listOf("香港", "澳门", "内地", "台湾", "新加坡", "日韩", "国际", "网络音乐", "欧洲", "美国",
+        "马来西亚", "北美", "南美")
     val index = source.indexOf(category)
     if (category.isBlank()) return stringResource(R.string.radio_uncategorized)
     if (index < 0) return category
     return when {
         locale.language == "en" -> listOf("Hong Kong", "Macau", "Mainland China", "Taiwan", "Singapore",
-            "Japan & South Korea", "International", "Online Music", "Europe", "USA")[index]
+            "Japan & South Korea", "International", "Online Music", "Europe", "USA",
+            "Malaysia", "North America", "South America")[index]
         locale.country in listOf("TW", "HK") -> listOf("香港", "澳門", "內地", "台灣", "新加坡", "日韓",
-            "國際", "網路音樂", "歐洲", "美國")[index]
+            "國際", "網路音樂", "歐洲", "美國", "馬來西亞", "北美", "南美")[index]
         else -> category
     }
 }
