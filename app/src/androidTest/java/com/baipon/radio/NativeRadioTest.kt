@@ -41,6 +41,15 @@ class NativeRadioTest {
     }
 
     @Test
+    fun hlsDetectionHandlesNestedProxiesAndMalformedTargets() {
+        val source = "https://example.org/live.m3u8?token=a+b"
+        val first = radioEndpoint("proxy", "url", source)
+        assertTrue(isHlsStream(radioEndpoint("proxy", "url", first)))
+        assertFalse(isHlsStream(radioEndpoint("proxy", "url", "http:not-a-hierarchical-url")))
+        assertFalse(isHlsStream(radioEndpoint("proxy", "url", "https://example.org/live.mp3")))
+    }
+
+    @Test
     fun restoresOldProfileAndRemapsSavedAddressesWithoutDroppingAliases() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val preferenceName = "radio-test-" + UUID.randomUUID()

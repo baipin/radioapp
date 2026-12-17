@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Process
+import androidx.annotation.RequiresApi
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -15,19 +16,21 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionError
 import androidx.media3.session.SessionResult
-import androidx.preference.PreferenceManager
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import org.json.JSONObject
 
 @UnstableApi
-class PlaybackService : MediaSessionService() {
+class PlaybackService : MediaSessionService(), MediaSessionService.Listener {
     private var mediaSession: MediaSession? = null
     private lateinit var player: ExoPlayer
     private lateinit var handler: Handler
@@ -40,16 +43,45 @@ class PlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
-        player = ExoPlayer.Builder(this)
+        RadioDiagnostics.event("playback_service_created")
+        val renderers = DefaultRenderersFactory(this).setEnableDecoderFallback(true)
+        player = ExoPlayer.Builder(this, renderers)
             .setAudioAttributes(AudioAttributes.Builder()
                 .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).setUsage(C.USAGE_MEDIA).build(), true)
             .setHandleAudioBecomingNoisy(true)
             .build()
         handler = Handler(player.applicationLooper)
+        RadioDiagnostics.event("playback_player_ready")
+        setListener(this)
         player.addListener(object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                RadioDiagnostics.event("player_${error.errorCodeName}", error.errorCode, error)
+                generateSequence<Throwable>(error) { it.cause }.take(6)
+                    .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+                    .firstOrNull()?.let { RadioDiagnostics.event("stream_http_status", it.responseCode) }
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                RadioDiagnostics.event(when (playbackState) {
+                    Player.STATE_BUFFERING -> "player_buffering"
+                    Player.STATE_READY -> "player_ready"
+                    Player.STATE_ENDED -> "player_ended"
+                    else -> "player_idle"
+                })
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                RadioDiagnostics.event(if (playWhenReady) "play_when_ready_enabled" else "play_when_ready_disabled", reason)
+            }
+
+            override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+                RadioDiagnostics.event("playback_suppression_reason", playbackSuppressionReason)
+            }
+
             override fun onEvents(player: Player, events: Player.Events) {
                 if (events.contains(Player.EVENT_IS_PLAYING_CHANGED)) {
                     val now = android.os.SystemClock.elapsedRealtime()
+                    RadioDiagnostics.event(if (player.isPlaying) "audio_playing" else "audio_stopped")
                     if (player.isPlaying) {
                         limitedPlaybackSince = now
                     } else {
@@ -76,7 +108,10 @@ class PlaybackService : MediaSessionService() {
                 override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo):
                     MediaSession.ConnectionResult {
                     val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
-                    if (controller.uid == Process.myUid()) commands.add(playCommand)
+                    if (controller.uid == Process.myUid()) {
+                        RadioDiagnostics.event("app_controller_accepted")
+                        commands.add(playCommand)
+                    }
                     return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                         .setAvailableSessionCommands(commands.build()).build()
                 }
@@ -88,44 +123,84 @@ class PlaybackService : MediaSessionService() {
                     if (customCommand.customAction != playCommand.customAction) {
                         return super.onCustomCommand(session, controller, customCommand, args)
                     }
-                    val requested = if (controller.uid == Process.myUid()) {
-                        runCatching { Station.fromJson(JSONObject(args.getString("station").orEmpty())) }.getOrNull()
-                    } else null
-                    if (requested == null) {
-                        return Futures.immediateFuture(SessionResult(SessionResult.RESULT_ERROR_BAD_VALUE))
+                    if (controller.uid != Process.myUid()) {
+                        return Futures.immediateFuture(SessionResult(SessionError.ERROR_PERMISSION_DENIED))
                     }
-                    playStation(requested)
-                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                    RadioDiagnostics.event("playback_command_received", args.getInt(REQUEST_ID))
+                    val requested = runCatching { Station.fromJson(JSONObject(args.getString("station").orEmpty())) }
+                        .onFailure { RadioDiagnostics.event("playback_command_decode_failed", error = it) }
+                        .getOrNull()
+                    if (requested == null) {
+                        RadioDiagnostics.event("playback_command_rejected")
+                        return Futures.immediateFuture(SessionResult(SessionError.ERROR_BAD_VALUE))
+                    }
+                    val result = if (playStation(requested, args.getBoolean(FORCE_PROXY))) {
+                        SessionResult(SessionResult.RESULT_SUCCESS)
+                    } else {
+                        SessionResult(SessionError.ERROR_INVALID_STATE)
+                    }
+                    RadioDiagnostics.event("playback_command_replied", result.resultCode)
+                    return Futures.immediateFuture(result)
                 }
             }).build()
+        RadioDiagnostics.event("playback_session_ready")
     }
 
-    private fun playStation(station: Station) {
+    @RequiresApi(31)
+    override fun onForegroundServiceStartNotAllowedException() {
+        RadioDiagnostics.event("playback_foreground_start_denied")
+        if (mediaSession != null && player.playWhenReady) markUnavailable()
+    }
+
+    private fun playStation(station: Station, forceProxy: Boolean): Boolean {
+        RadioDiagnostics.event(if (forceProxy) "play_proxy_requested" else "play_requested")
         cancelRecovery()
         this.station = station
         routeIndex = 0
         retryCount = 0
         limitedPlaybackSince = null
-        val forceProxy = PreferenceManager.getDefaultSharedPreferences(this)
-            .getBoolean("use_media_proxy", false)
         routes = streamRoutes(station, forceProxy)
-        loadRoute()
+        return loadRoute()
     }
 
-    private fun loadRoute() {
-        val current = station ?: return
-        val url = routes.getOrNull(routeIndex) ?: return
+    private fun loadRoute(): Boolean {
+        val current = station ?: return false
+        while (routeIndex < routes.size) {
+            try {
+                startRoute(current, routes[routeIndex])
+                return true
+            } catch (error: RuntimeException) {
+                RadioDiagnostics.event("route_start_failed", routeIndex + 1, error)
+                routeIndex++
+                retryCount = 0
+            }
+        }
+        markUnavailable()
+        return false
+    }
+
+    private fun startRoute(current: Station, url: String) {
+        val proxy = isRadioProxy(url)
+        RadioDiagnostics.event(if (proxy) "proxy_route" else "direct_route", routeIndex + 1)
         val metadata = MediaMetadata.Builder().setTitle(current.name)
             .setArtist(getString(R.string.app_name))
             .setIsBrowsable(false).setIsPlayable(true)
             .setMediaType(MediaMetadata.MEDIA_TYPE_RADIO_STATION)
-            .apply { if (isRadioUrl(current.logo)) setArtworkUri(Uri.parse(current.logo)) }.build()
+            // The UI loads station logos separately. Keep remote artwork out of system notification updates.
+            .setExtras(Bundle().apply { putString(STATION_LOGO, current.logo) }).build()
         val item = MediaItem.Builder().setMediaId(current.url).setUri(url).setMediaMetadata(metadata)
         if (isHlsStream(url)) item.setMimeType(MimeTypes.APPLICATION_M3U8)
-        setStatus(proxy = isRadioProxy(url) && routeIndex > 0)
+        setStatus(proxy = proxy && routeIndex > 0)
         player.setMediaItem(item.build())
         player.prepare()
         player.play()
+    }
+
+    private fun markUnavailable() {
+        RadioDiagnostics.event("playback_unavailable")
+        cancelRecovery()
+        player.pause()
+        setStatus(unavailable = true)
     }
 
     private fun cancelRecovery() {
@@ -154,11 +229,11 @@ class PlaybackService : MediaSessionService() {
             recovery = null
             if (!player.playWhenReady || station != current ||
                 player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) return@Runnable
+            RadioDiagnostics.event(if (failed) "recovering_failed_route" else "route_buffer_timeout", routeIndex + 1)
             when {
                 failed && player.playerError?.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW &&
                     retryCount < 1 -> {
                     retryCount++
-                    player.seekToDefaultPosition()
                     loadRoute()
                 }
                 routeIndex + 1 < routes.size -> {
@@ -171,8 +246,7 @@ class PlaybackService : MediaSessionService() {
                     loadRoute()
                 }
                 else -> {
-                    setStatus(unavailable = true)
-                    player.pause()
+                    markUnavailable()
                 }
             }
         }
@@ -187,9 +261,25 @@ class PlaybackService : MediaSessionService() {
         })
     }
 
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
+        if (controllerInfo.uid == Process.myUid()) {
+            RadioDiagnostics.event(if (mediaSession != null) "app_session_requested" else "app_session_missing")
+        }
+        return mediaSession
+    }
+
+    override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+        try {
+            super.onUpdateNotification(session, startInForegroundRequired)
+        } catch (error: RuntimeException) {
+            RadioDiagnostics.event("playback_notification_failed", error = error)
+            throw error
+        }
+    }
 
     override fun onDestroy() {
+        RadioDiagnostics.event("playback_service_destroyed")
+        clearListener()
         cancelRecovery()
         mediaSession?.release()
         mediaSession = null
@@ -198,6 +288,9 @@ class PlaybackService : MediaSessionService() {
     }
 
     companion object {
+        internal const val FORCE_PROXY = "force_proxy"
+        internal const val REQUEST_ID = "request_id"
+        internal const val STATION_LOGO = "com.baipon.radio.station_logo"
         internal val playCommand = SessionCommand("PLAY_STREAM", Bundle.EMPTY)
     }
 }
@@ -208,10 +301,17 @@ internal fun isRadioProxy(address: String): Boolean {
 }
 
 internal fun isHlsStream(address: String): Boolean {
-    val uri = Uri.parse(address)
-    return uri.path.orEmpty().contains(".m3u8", ignoreCase = true) ||
-        uri.getQueryParameter("type").equals("hls", true) ||
-        (isRadioProxy(address) && uri.getQueryParameter("url")?.let(::isHlsStream) == true)
+    var current = address
+    while (isRadioUrl(current)) {
+        val uri = Uri.parse(current)
+        if (uri.path.orEmpty().contains(".m3u8", ignoreCase = true) ||
+            uri.getQueryParameter("type").equals("hls", true)) return true
+        if (!isRadioProxy(current)) return false
+        val target = uri.getQueryParameter("url") ?: return false
+        if (target.length >= current.length) return false
+        current = target
+    }
+    return false
 }
 
 internal fun streamRoutes(station: Station, forceProxy: Boolean): List<String> {

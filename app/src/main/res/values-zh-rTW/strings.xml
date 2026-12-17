@@ -147,4 +147,11 @@
     <string name="radio_color_swatch">選用色彩 %1$s</string>
     <string name="radio_ad_label">廣告</string>
     <string name="radio_ad_privacy">廣告隱私選項</string>
+    <string name="radio_diagnostics">問題報告與執行記錄</string>
+    <string name="radio_crash_detected">偵測到上次執行異常</string>
+    <string name="radio_diagnostics_review">執行記錄及回報問題</string>
+    <string name="radio_diagnostics_explanation">如果使用 App 時遇到問題，可點選下方按鈕向開發者回報。按鈕會開啟郵件草稿，你可以確認記錄內容後再傳送。</string>
+    <string name="radio_diagnostics_email">向開發者回報問題</string>
+    <string name="settings_back">返回</string>
+    <string name="radio_proxy_next_station">下次切換電台時生效</string>
 </resources>

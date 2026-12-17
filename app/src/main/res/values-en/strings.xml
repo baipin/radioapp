@@ -147,4 +147,11 @@
     <string name="radio_color_swatch">Use color %1$s</string>
     <string name="radio_ad_label">Ad</string>
     <string name="radio_ad_privacy">Ad privacy options</string>
+    <string name="radio_diagnostics">Issue report and runtime logs</string>
+    <string name="radio_crash_detected">The app previously closed unexpectedly</string>
+    <string name="radio_diagnostics_review">Runtime logs and issue reporting</string>
+    <string name="radio_diagnostics_explanation">If you run into a problem while using the app, tap the button below to report it to the developer. You can review the logs in the email draft before sending.</string>
+    <string name="radio_diagnostics_email">Report a problem to the developer</string>
+    <string name="settings_back">Back</string>
+    <string name="radio_proxy_next_station">Applies the next time you switch stations.</string>
 </resources>

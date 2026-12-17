@@ -1,19 +1,15 @@
 
 package com.baipon.radio
 
-import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.os.Build
 import android.os.Bundle
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
@@ -24,12 +20,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
-import androidx.core.net.toUri
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.Lifecycle
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
+import androidx.media3.session.SessionResult
 import androidx.media3.session.SessionToken
 import androidx.preference.PreferenceManager
 import com.baipon.radio.ui.theme.BaipinRadioTheme
@@ -37,9 +34,12 @@ import com.baipon.radio.ui.theme.radioAccent
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ExecutionException
 
 internal data class RadioPlayback(
@@ -56,11 +56,17 @@ class MainActivity : AppCompatActivity() {
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
     private var pendingStation: Station? = null
+    private var startingStation: Station? = null
+    private var reconnectJob: Job? = null
+    private var connectionTimeout: Job? = null
+    private var commandTimeout: Job? = null
+    private var retriedConnection = false
+    private var crashReportChecked = false
+    private var playbackRequest = 0
     private var stationGrid by mutableStateOf(false)
     private var customAccent by mutableStateOf<Int?>(null)
     private var playback by mutableStateOf(RadioPlayback())
     private var migrationView: WebView? = null
-    private val updateJsonUrl = "${RADIO_HOME}android.json"
 
     override fun attachBaseContext(newBase: Context) {
         val language = LocaleHelper.getSavedLanguage(newBase)
@@ -88,10 +94,12 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             BaipinRadioTheme(darkTheme = dark, customAccent = customAccent) {
-                RadioScreen(library, playback, dark, stationGrid, fullScreen, ::selectStation, ::togglePlayback,
-                    onFullScreenChange = { fullScreen = it },
-                    onSettings = { startActivity(Intent(this, SettingsActivity::class.java)) },
-                    radioAds = radioAds)
+                AppUpdateCheck(automatic = savedInstanceState == null) { _, _ ->
+                    RadioScreen(library, playback, dark, stationGrid, fullScreen, ::selectStation, ::togglePlayback,
+                        onFullScreenChange = { fullScreen = it },
+                        onSettings = { startActivity(Intent(this, SettingsActivity::class.java)) },
+                        radioAds = radioAds)
+                }
             }
         }
         lifecycleScope.launch {
@@ -99,7 +107,6 @@ class MainActivity : AppCompatActivity() {
             if (!library.migrated) migrateWebStorage()
             library.refresh()
         }
-        if (savedInstanceState == null) checkUpdate()
         radioAds.updateConsent()
     }
 
@@ -111,6 +118,22 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         readDisplayPreferences()
+        if (!crashReportChecked) {
+            crashReportChecked = true
+            lifecycleScope.launch {
+                val crashTime = withContext(Dispatchers.IO) { RadioDiagnostics.latestCrashTime(applicationContext) }
+                val prefs = getPreferences(MODE_PRIVATE)
+                if (crashTime > prefs.getLong("last_crash_prompt", 0L) && !isFinishing) {
+                    prefs.edit().putLong("last_crash_prompt", crashTime).apply()
+                    MaterialAlertDialogBuilder(this@MainActivity)
+                        .setTitle(R.string.radio_crash_detected)
+                        .setNegativeButton(R.string.cancel, null)
+                        .setPositiveButton(R.string.radio_diagnostics_review) { _, _ ->
+                            startActivity(Intent(this@MainActivity, DiagnosticsActivity::class.java))
+                        }.show()
+                }
+            }
+        }
     }
 
     private fun readDisplayPreferences() {
@@ -120,81 +143,213 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun connectPlayer() {
-        if (controllerFuture != null) return
-        val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
-        val future = MediaController.Builder(this, token)
-            .setListener(object : MediaController.Listener {
-                override fun onExtrasChanged(controller: MediaController, extras: Bundle) {
-                    syncPlayback(controller)
-                }
-                override fun onDisconnected(controller: MediaController) {
-                    if (this@MainActivity.controller !== controller) return
-                    this@MainActivity.controller = null
-                    controllerFuture = null
-                    playback = RadioPlayback()
-                }
-            }).buildAsync()
+        if (controllerFuture != null || isFinishing || isDestroyed) return
+        RadioDiagnostics.event("controller_connect_started")
+        val future = try {
+            val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
+            MediaController.Builder(this, token)
+                .setListener(object : MediaController.Listener {
+                    override fun onExtrasChanged(controller: MediaController, extras: Bundle) {
+                        syncPlayback(controller)
+                    }
+                    override fun onDisconnected(controller: MediaController) {
+                        if (this@MainActivity.controller !== controller) return
+                        handleControllerLoss("controller_disconnected")
+                    }
+                }).buildAsync()
+        } catch (error: RuntimeException) {
+            handleControllerLoss("controller_connect_exception", error)
+            return
+        }
         controllerFuture = future
+        connectionTimeout = lifecycleScope.launch {
+            delay(10_000)
+            if (controllerFuture === future && controller == null) {
+                handleControllerLoss("controller_connect_timeout")
+            }
+        }
         future.addListener({
             if (isDestroyed || controllerFuture !== future) return@addListener
+            connectionTimeout?.cancel()
+            connectionTimeout = null
             try {
                 val connected = future.get()
+                if (!connected.isConnected) {
+                    handleControllerLoss("controller_not_connected")
+                    return@addListener
+                }
                 controller = connected
+                RadioDiagnostics.event("controller_connected")
                 connected.addListener(object : Player.Listener {
                     override fun onEvents(player: Player, events: Player.Events) {
                         syncPlayback(connected)
                     }
                 })
                 syncPlayback(connected)
-                pendingStation?.let(::selectStation)
-            } catch (_: ExecutionException) {
-                controllerFuture = null
-                pendingStation = null
-                playback = playback.copy(state = RadioPlaybackState.UNAVAILABLE)
+                if (canRetryPlayback()) pendingStation?.let(::requestPlayback)
+            } catch (error: ExecutionException) {
+                handleControllerLoss("controller_connection_failed", error)
+            } catch (_: CancellationException) {
+                handleControllerLoss("controller_connection_cancelled")
+            } catch (error: RuntimeException) {
+                handleControllerLoss("controller_setup_failed", error)
             }
         }, ContextCompat.getMainExecutor(this))
     }
 
     private fun syncPlayback(active: MediaController) {
+        if (controller !== active || pendingStation != null || commandTimeout != null) return
         val item = active.currentMediaItem
         if (item == null) {
-            if (pendingStation == null) playback = RadioPlayback()
+            if (startingStation == null && playback.state != RadioPlaybackState.UNAVAILABLE) playback = RadioPlayback()
             return
         }
-        playback = RadioPlayback(item.mediaId, active.mediaMetadata.title?.toString().orEmpty(),
-            active.mediaMetadata.artworkUri?.toString().orEmpty(),
-            radioPlaybackState(active, active.sessionExtras))
+        val metadata = item.mediaMetadata
+        if (startingStation?.let { it.url != item.mediaId || it.name != metadata.title?.toString() } == true) return
+        val state = radioPlaybackState(active, active.sessionExtras)
+        if (state == RadioPlaybackState.PLAYING || state == RadioPlaybackState.UNAVAILABLE) {
+            startingStation = null
+        }
+        playback = RadioPlayback(item.mediaId, metadata.title?.toString().orEmpty(),
+            metadata.extras?.getString(PlaybackService.STATION_LOGO).orEmpty(),
+            state)
     }
 
     private fun selectStation(station: Station) {
+        RadioDiagnostics.event("station_selected")
+        reconnectJob?.cancel()
+        invalidatePlaybackCommand()
+        retriedConnection = false
+        requestPlayback(station)
+    }
+
+    private fun requestPlayback(station: Station) {
         val active = controller
+        playback = RadioPlayback(station.url, station.name, station.logo, RadioPlaybackState.RECONNECTING)
         if (active == null) {
             pendingStation = station
-            playback = RadioPlayback(station.url, station.name, station.logo, RadioPlaybackState.RECONNECTING)
             connectPlayer()
             return
         }
         pendingStation = null
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
-            !getPreferences(MODE_PRIVATE).getBoolean("asked_notifications", false)) {
-            getPreferences(MODE_PRIVATE).edit().putBoolean("asked_notifications", true).apply()
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        startingStation = station
+        val request = ++playbackRequest
+        if (!active.isConnected) {
+            handleControllerLoss("playback_controller_already_disconnected")
+            return
         }
-        active.sendCustomCommand(PlaybackService.playCommand, Bundle().apply {
-            putString("station", station.toJson().toString())
-        })
+        if (!active.isSessionCommandAvailable(PlaybackService.playCommand)) {
+            handleControllerLoss("playback_command_not_available")
+            return
+        }
+        RadioDiagnostics.event("playback_command_sent", request)
+        val result = try {
+            val forceProxy = PreferenceManager.getDefaultSharedPreferences(this).getBoolean("use_media_proxy", false)
+            active.sendCustomCommand(PlaybackService.playCommand, Bundle().apply {
+                putString("station", station.toJson().toString())
+                putBoolean(PlaybackService.FORCE_PROXY, forceProxy)
+                putInt(PlaybackService.REQUEST_ID, request)
+            })
+        } catch (error: RuntimeException) {
+            handleControllerLoss("playback_command_exception", error)
+            return
+        }
+        commandTimeout = lifecycleScope.launch {
+            delay(8_000)
+            if (controller === active && playbackRequest == request) {
+                handleControllerLoss("playback_command_timeout")
+            }
+        }
+        result.addListener({
+            if (controller !== active || playbackRequest != request || isDestroyed) return@addListener
+            commandTimeout?.cancel()
+            commandTimeout = null
+            val code = try {
+                result.get().resultCode
+            } catch (_: CancellationException) {
+                SessionResult.RESULT_ERROR_SESSION_DISCONNECTED
+            } catch (error: ExecutionException) {
+                handleControllerLoss("playback_command_future_failed", error)
+                return@addListener
+            }
+            RadioDiagnostics.event("playback_command_result", code)
+            if (code == SessionResult.RESULT_ERROR_SESSION_DISCONNECTED || !active.isConnected) {
+                handleControllerLoss("playback_command_disconnected")
+                return@addListener
+            }
+            if (code != SessionResult.RESULT_SUCCESS) {
+                startingStation = null
+                playback = RadioPlayback(station.url, station.name, station.logo, RadioPlaybackState.UNAVAILABLE)
+            } else {
+                syncPlayback(active)
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun handleControllerLoss(event: String, error: Throwable? = null) {
+        RadioDiagnostics.event(event, error = error)
+        releasePlayerController()
+        val interrupted = startingStation ?: pendingStation
+        startingStation = null
+        if (interrupted != null && !retriedConnection && canRetryPlayback()) {
+            retriedConnection = true
+            pendingStation = interrupted
+            playback = RadioPlayback(interrupted.url, interrupted.name, interrupted.logo,
+                RadioPlaybackState.RECONNECTING)
+            RadioDiagnostics.event("controller_reconnect_scheduled")
+            reconnectJob = lifecycleScope.launch {
+                delay(400)
+                if (pendingStation != null && canRetryPlayback()) {
+                    connectPlayer()
+                }
+            }
+            return
+        }
+        pendingStation = null
+        playback = when {
+            interrupted != null -> RadioPlayback(interrupted.url, interrupted.name, interrupted.logo,
+                RadioPlaybackState.UNAVAILABLE)
+            playback.url != null -> playback.copy(state = RadioPlaybackState.UNAVAILABLE)
+            else -> RadioPlayback()
+        }
+    }
+
+    private fun canRetryPlayback(): Boolean =
+        lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && !isFinishing && !isDestroyed
+
+    private fun invalidatePlaybackCommand() {
+        playbackRequest++
+        commandTimeout?.cancel()
+        commandTimeout = null
+    }
+
+    private fun releasePlayerController() {
+        connectionTimeout?.cancel()
+        connectionTimeout = null
+        invalidatePlaybackCommand()
+        val future = controllerFuture
+        controllerFuture = null
+        controller = null
+        try {
+            future?.let(MediaController::releaseFuture)
+        } catch (error: RuntimeException) {
+            RadioDiagnostics.event("controller_release_failed", error = error)
+        }
     }
 
     private fun togglePlayback() {
         val active = controller
         if (active == null && pendingStation != null) {
+            reconnectJob?.cancel()
             pendingStation = null
             playback = playback.copy(state = RadioPlaybackState.PAUSED)
             return
         }
         val selected = playback.url ?: return
         if (playback.state.canPause && active != null) {
+            invalidatePlaybackCommand()
+            startingStation = null
+            playback = playback.copy(state = RadioPlaybackState.PAUSED)
             active.pause()
         } else if (playback.state == RadioPlaybackState.UNAVAILABLE || active?.currentMediaItem == null) {
             selectStation(library.stations.firstOrNull { it.url == selected }
@@ -247,89 +402,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        reconnectJob?.cancel()
         radioAds.dispose()
         releaseMigration()
-        controllerFuture?.let(MediaController::releaseFuture)
-        controllerFuture = null
-        controller = null
+        releasePlayerController()
         super.onDestroy()
     }
 
-    private fun checkUpdate() {
-        val currentCode = try {
-            val pInfo = packageManager.getPackageInfo(packageName, 0)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pInfo.longVersionCode else @Suppress("DEPRECATION") pInfo.versionCode.toLong()
-        } catch (_: Exception) { 1L }
-
-        Thread {
-            try {
-                val connection = URL(updateJsonUrl).openConnection() as HttpURLConnection
-                connection.connectTimeout = 5000
-                connection.readTimeout = 5000
-                val data = try { connection.inputStream.bufferedReader().use { it.readText() } } finally { connection.disconnect() }
-                val json = JSONObject(data)
-                val serverCode = json.getLong("versionCode")
-                val serverName = json.getString("versionName")
-
-                val downloadUrl = json.getString("downloadUrl")
-
-                val updateLog = getUpdateLogByLanguage(json)
-
-                runOnUiThread {
-                    if (isDestroyed || isFinishing) return@runOnUiThread
-                    if (serverCode > currentCode) {
-                        showUpdateDialog(serverName, updateLog, downloadUrl)
-                    }
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }.start()
-    }
-
-    private fun getUpdateLogByLanguage(jsonObject: JSONObject): String {
-        return try {
-            if (jsonObject.has("updateLog")) {
-                val updateLogObj = jsonObject.getJSONObject("updateLog")
-
-                val currentLang = LocaleHelper.getCurrentLanguage(this)
-
-                val logText = when (currentLang) {
-                    "zh-CN" -> updateLogObj.optString("zh-CN", "")
-                    "zh-TW" -> updateLogObj.optString("zh-TW", "")
-                    "zh-HK" -> updateLogObj.optString("zh-HK", "")
-                    "en" -> updateLogObj.optString("en", "")
-                    else -> updateLogObj.optString("en", "")
-                }
-
-                if (logText.isEmpty()) {
-                    val fallback = updateLogObj.optString("en", "")
-                    if (fallback.isNotEmpty()) fallback else updateLogObj.optString("zh-CN", getString(R.string.new_version_found))
-                } else {
-                    logText
-                }
-            } else {
-                jsonObject.getString("updateLog")
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-            jsonObject.optString("updateLog", getString(R.string.new_version_found))
+    override fun onStop() {
+        reconnectJob?.cancel()
+        if (pendingStation != null) {
+            RadioDiagnostics.event("pending_playback_cancelled_on_stop")
+            pendingStation = null
+            playback = playback.copy(state = RadioPlaybackState.PAUSED)
         }
+        super.onStop()
     }
-
-    private fun showUpdateDialog(newName: String, log: String, url: String) {
-        MaterialAlertDialogBuilder(this)
-            .setTitle(getString(R.string.new_version_found) + ": $newName")
-            .setMessage(log)
-            .setPositiveButton(getString(R.string.download_now)) { _, _ ->
-                try {
-                    startActivity(Intent(Intent.ACTION_VIEW, url.toUri()))
-                } catch (_: Exception) {
-                    Toast.makeText(this, getString(R.string.cannot_open_link), Toast.LENGTH_SHORT).show()
-                }
-            }
-            .setNegativeButton(getString(R.string.later), null)
-            .show()
-    }
-
 }

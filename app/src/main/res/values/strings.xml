@@ -148,4 +148,11 @@
     <string name="radio_color_swatch">选用颜色 %1$s</string>
     <string name="radio_ad_label">广告</string>
     <string name="radio_ad_privacy">广告隐私选项</string>
+    <string name="radio_diagnostics">问题报告与运行日志</string>
+    <string name="radio_crash_detected">检测到上次运行异常</string>
+    <string name="radio_diagnostics_review">运行日志及报告问题</string>
+    <string name="radio_diagnostics_explanation">如果在使用 App 时遇到问题，可点击下方按钮向开发者报告。按钮会打开邮件草稿，你可以检查日志内容后再发送。</string>
+    <string name="radio_diagnostics_email">向开发者报告问题</string>
+    <string name="settings_back">返回</string>
+    <string name="radio_proxy_next_station">下次切换电台时生效</string>
 </resources>

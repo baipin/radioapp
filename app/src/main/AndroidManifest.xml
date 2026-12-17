@@ -12,6 +12,7 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <application
+        android:name=".RadioApplication"
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
@@ -44,6 +45,7 @@
         <service
             android:name=".PlaybackService"
             android:foregroundServiceType="mediaPlayback"
+            android:process=":playback"
             android:exported="true">
 
             <intent-filter>
@@ -57,6 +59,8 @@
             android:configChanges="orientation|screenSize|keyboardHidden|locale|layoutDirection|uiMode"
             android:exported="false"
             android:theme="@style/Theme.BaipinRadio" />
+
+        <activity android:name=".DiagnosticsActivity" android:exported="false" />
 
     </application>
 
