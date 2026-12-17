@@ -51,7 +51,7 @@
     <!-- 對話框 -->
     <string name="dialog_title_add">新增電台</string>
     <string name="dialog_title_edit">編輯電台</string>
-    <string name="dialog_desc">百品電台會先嘗試直連電台，若果失敗百品電台將會使用伺服器進行反代連接，使您在世界各地都可享受電台服務。</string>
+    <string name="dialog_desc">如果連線失敗，本 App 將使用百品電台全球網路加速連線。</string>
     <string name="field_name">名稱</string>
     <string name="field_url">連結</string>
     <string name="field_category">分類</string>
@@ -113,4 +113,38 @@
     <string name="proxy_status_toast">已%1$s代理模式，重啟後生效</string>
     <string name="status_on">開啟</string>
     <string name="status_off">關閉</string>
+    <string name="radio_search">搜尋電台</string>
+    <string name="clear_search">清除搜尋</string>
+    <string name="radio_empty_favorites">尚無收藏</string>
+    <string name="radio_empty">找不到電台</string>
+    <string name="radio_uncategorized">未分類</string>
+    <string name="radio_cached_catalog">同步失敗，正在顯示本機目錄</string>
+    <string name="radio_edit_hint">點選電台進行編輯，使用箭頭調整順序。</string>
+    <string name="radio_move_up">上移</string>
+    <string name="radio_move_down">下移</string>
+    <string name="radio_unfavorite">取消收藏</string>
+    <string name="radio_invalid_station">請輸入電台名稱及有效的 HTTP 或 HTTPS 連結。</string>
+    <string name="radio_categories">電台分類</string>
+    <string name="radio_open_player">展開播放器</string>
+    <string name="radio_close_player">關閉全螢幕播放器</string>
+    <string name="radio_display_style">電台顯示樣式</string>
+    <string name="radio_display_list">列表</string>
+    <string name="radio_display_grid">網格</string>
+    <string name="radio_on_air">正在播出：%1$s</string>
+    <string name="radio_copy_track">複製曲名</string>
+    <string name="radio_track_copied">已複製曲名</string>
+    <string name="radio_json_example">JSON 範例</string>
+    <string name="radio_preset_station">預設電台</string>
+    <string name="radio_palette">配色</string>
+    <string name="radio_default_colors">應用程式預設配色</string>
+
+    <string name="radio_track_pending">辨識到音樂後會自動在此顯示</string>
+    <string name="radio_list_updated">電台列表已更新</string>
+    <string name="radio_close_search">關閉搜尋</string>
+    <string name="radio_custom_colors">使用者自訂</string>
+    <string name="radio_hex_color">十六進位色碼</string>
+    <string name="radio_invalid_color">請輸入 6 位十六進位色碼，例如 #6650A4</string>
+    <string name="radio_color_swatch">選用色彩 %1$s</string>
+    <string name="radio_ad_label">廣告</string>
+    <string name="radio_ad_privacy">廣告隱私選項</string>
 </resources>

@@ -22,6 +22,10 @@
         android:theme="@style/Theme.BaipinRadio"
         android:usesCleartextTraffic="true">
 
+        <meta-data
+            android:name="com.google.android.gms.ads.APPLICATION_ID"
+            android:value="ca-app-pub-3664886958722859~2719168887" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"

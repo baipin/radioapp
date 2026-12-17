@@ -2,17 +2,24 @@ package com.baipon.radio
 
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.graphics.drawable.GradientDrawable
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.view.View
+import android.view.WindowManager
 import android.widget.LinearLayout
+import android.widget.RadioGroup
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
 import androidx.core.net.toUri
+import androidx.core.widget.doAfterTextChanged
 import kotlinx.coroutines.*
 import org.json.JSONObject
 import java.io.File
@@ -23,11 +30,26 @@ import android.content.res.Configuration
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.preference.PreferenceManager
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.color.DynamicColors
+import com.google.android.material.color.DynamicColorsOptions
+import com.google.android.material.color.MaterialColors
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
+import com.baipon.radio.ui.theme.ACCENT_COLOR_PREF
+import com.baipon.radio.ui.theme.CUSTOM_PALETTE_PREF
+import com.baipon.radio.ui.theme.DEFAULT_ACCENT
+import com.baipon.radio.ui.theme.formatAccentColor
+import com.baipon.radio.ui.theme.parseAccentColor
+import com.baipon.radio.ui.theme.radioAccent
+import kotlin.math.roundToInt
 
-private lateinit var prefs: SharedPreferences
+internal const val STATION_GRID_PREF = "station_grid"
 
 class SettingsActivity : AppCompatActivity() {
 
+    private lateinit var prefs: SharedPreferences
     private val mainScope = MainScope()
     // 更新配置地址
     private val updateJsonUrl = "https://radio.baipon.com/android.json"
@@ -39,9 +61,17 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        when (RadioLibrary(this).theme) {
+            "dark" -> delegate.localNightMode = AppCompatDelegate.MODE_NIGHT_YES
+            "light" -> delegate.localNightMode = AppCompatDelegate.MODE_NIGHT_NO
+        }
+        prefs = PreferenceManager.getDefaultSharedPreferences(this)
+        prefs.radioAccent()?.let { seed ->
+            val options = DynamicColorsOptions.Builder().setContentBasedSource(seed).build()
+            DynamicColors.applyToActivityIfAvailable(this, options)
+        }
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_settings)
-        prefs = PreferenceManager.getDefaultSharedPreferences(this)
 
         // 在 setContentView 之后调用
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -70,6 +100,11 @@ class SettingsActivity : AppCompatActivity() {
 
         // 设置当前语言显示
         updateLanguageDisplay()
+        bindStationLayout()
+        findViewById<TextView>(R.id.tv_radio_palette).setText(
+            if (prefs.radioAccent() == null) R.string.radio_default_colors else R.string.radio_custom_colors
+        )
+        findViewById<View>(R.id.btn_radio_palette).setOnClickListener { showPaletteDialog() }
 
         // --- 核心交互部分 ---
 
@@ -129,6 +164,106 @@ class SettingsActivity : AppCompatActivity() {
                 it.isChecked = !it.isChecked // 改变状态会直接触发上面的 setOnCheckedChangeListener
             }
         }
+    }
+
+    private fun bindStationLayout() {
+        val choices = arrayOf(getString(R.string.radio_display_list), getString(R.string.radio_display_grid))
+        val value = findViewById<TextView>(R.id.tv_station_layout)
+        fun selectedIndex() = if (prefs.getBoolean(STATION_GRID_PREF, false)) 1 else 0
+        value.text = choices[selectedIndex()]
+        findViewById<View>(R.id.btn_station_layout).setOnClickListener {
+            MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.radio_display_style)
+                .setSingleChoiceItems(choices, selectedIndex()) { dialog, index ->
+                    prefs.edit().putBoolean(STATION_GRID_PREF, index == 1).apply()
+                    value.text = choices[index]
+                    dialog.dismiss()
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        }
+    }
+
+    private fun showPaletteDialog() {
+        val content = layoutInflater.inflate(R.layout.dialog_radio_palette, null)
+        val mode = content.findViewById<RadioGroup>(R.id.palette_mode)
+        val controls = content.findViewById<View>(R.id.palette_controls)
+        val swatches = content.findViewById<LinearLayout>(R.id.palette_swatches)
+        val field = content.findViewById<TextInputLayout>(R.id.palette_hex_field)
+        field.setStartIconTintList(null)
+        val hex = content.findViewById<TextInputEditText>(R.id.palette_hex)
+        val density = resources.displayMetrics.density
+        val currentAccent = prefs.radioAccent()
+
+        val colors = listOf(DEFAULT_ACCENT, 0xFF2160BD.toInt(), 0xFF25815E.toInt(),
+            0xFFB34C1D.toInt(), 0xFFB12F71.toInt())
+        val outline = MaterialColors.getColor(content, com.google.android.material.R.attr.colorOnSurface)
+        val paletteButtons = colors.map { color ->
+            MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                isCheckable = true
+                cornerRadius = (18 * density).roundToInt()
+                minimumWidth = 0
+                minWidth = 0
+                backgroundTintList = ColorStateList.valueOf(color)
+                strokeColor = ColorStateList.valueOf(outline)
+                contentDescription = getString(R.string.radio_color_swatch, formatAccentColor(color))
+                setOnClickListener { hex.setText(formatAccentColor(color)) }
+                val params = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+                    .apply { marginEnd = (4 * density).roundToInt() }
+                swatches.addView(this, params)
+            }
+        }
+
+        fun updatePreview() {
+            val color = parseAccentColor(hex.text.toString())
+            field.error = null
+            field.startIconDrawable = color?.let {
+                GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    val size = (24 * density).roundToInt()
+                    setSize(size, size)
+                    setColor(it)
+                    setStroke(density.roundToInt().coerceAtLeast(1), outline)
+                }
+            }
+            paletteButtons.forEachIndexed { index, button ->
+                button.isChecked = color == colors[index]
+                button.strokeWidth = if (button.isChecked) (3 * density).roundToInt() else 0
+            }
+        }
+
+        hex.setText(formatAccentColor(prefs.getInt(ACCENT_COLOR_PREF, DEFAULT_ACCENT)))
+        hex.doAfterTextChanged { updatePreview() }
+        updatePreview()
+        mode.check(if (currentAccent == null) R.id.palette_default else R.id.palette_custom)
+        controls.visibility = if (currentAccent == null) View.GONE else View.VISIBLE
+        mode.setOnCheckedChangeListener { _, selected ->
+            controls.visibility = if (selected == R.id.palette_custom) View.VISIBLE else View.GONE
+        }
+
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.radio_palette)
+            .setView(content)
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton(R.string.btn_save, null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val custom = mode.checkedRadioButtonId == R.id.palette_custom
+                val selected = if (custom) parseAccentColor(hex.text.toString()) else null
+                if (custom && selected == null) {
+                    field.error = getString(R.string.radio_invalid_color)
+                    return@setOnClickListener
+                }
+                prefs.edit().putBoolean(CUSTOM_PALETTE_PREF, custom).apply {
+                    if (selected != null) putInt(ACCENT_COLOR_PREF, selected)
+                }.apply()
+                dialog.dismiss()
+                if (selected != currentAccent) recreate()
+            }
+        }
+        dialog.show()
     }
 
     /**
@@ -191,7 +326,6 @@ class SettingsActivity : AppCompatActivity() {
                     // 【修复】清空任务栈，重新启动 MainActivity，并传递重新加载标志
                     val intent = Intent(this, MainActivity::class.java).apply {
                         flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
-                        putExtra("reload_webview", true)
                     }
                     startActivity(intent)
                     finish()

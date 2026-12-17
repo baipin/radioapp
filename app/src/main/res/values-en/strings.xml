@@ -51,7 +51,7 @@
     <!-- Dialog -->
     <string name="dialog_title_add">Add Station</string>
     <string name="dialog_title_edit">Edit Station</string>
-    <string name="dialog_desc">Baipin Radio will try to connect directly first. If it fails, it will use server proxy to let you enjoy radio services anywhere in the world.</string>
+    <string name="dialog_desc">If the connection fails, the app will use the Baipon Radio global network to speed up the connection.</string>
     <string name="field_name">Name</string>
     <string name="field_url">URL</string>
     <string name="field_category">Category</string>
@@ -113,4 +113,38 @@
     <string name="proxy_status_toast">Proxy mode %1$s, takes effect after restart</string>
     <string name="status_on">enabled</string>
     <string name="status_off">disabled</string>
+    <string name="radio_search">Search stations</string>
+    <string name="clear_search">Clear search</string>
+    <string name="radio_empty_favorites">No favorites yet</string>
+    <string name="radio_empty">No stations found</string>
+    <string name="radio_uncategorized">Uncategorized</string>
+    <string name="radio_cached_catalog">Sync failed. Showing the saved directory.</string>
+    <string name="radio_edit_hint">Tap a station to edit it. Use the arrows to change its order.</string>
+    <string name="radio_move_up">Move up</string>
+    <string name="radio_move_down">Move down</string>
+    <string name="radio_unfavorite">Remove favorite</string>
+    <string name="radio_invalid_station">Enter a station name and a valid HTTP or HTTPS URL.</string>
+    <string name="radio_categories">Station categories</string>
+    <string name="radio_open_player">Expand player</string>
+    <string name="radio_close_player">Close full-screen player</string>
+    <string name="radio_display_style">Station layout</string>
+    <string name="radio_display_list">List</string>
+    <string name="radio_display_grid">Grid</string>
+    <string name="radio_on_air">On air: %1$s</string>
+    <string name="radio_copy_track">Copy track name</string>
+    <string name="radio_track_copied">Track name copied</string>
+    <string name="radio_json_example">JSON example</string>
+    <string name="radio_preset_station">Preset station</string>
+    <string name="radio_palette">Color palette</string>
+    <string name="radio_default_colors">App default colors</string>
+
+    <string name="radio_track_pending">Recognized music will appear here automatically</string>
+    <string name="radio_list_updated">Station list updated</string>
+    <string name="radio_close_search">Close search</string>
+    <string name="radio_custom_colors">Custom colors</string>
+    <string name="radio_hex_color">Hex color</string>
+    <string name="radio_invalid_color">Enter a six-digit hex color such as #6650A4</string>
+    <string name="radio_color_swatch">Use color %1$s</string>
+    <string name="radio_ad_label">Ad</string>
+    <string name="radio_ad_privacy">Ad privacy options</string>
 </resources>

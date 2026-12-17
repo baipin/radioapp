@@ -15,8 +15,8 @@ android {
         applicationId = "com.baipon.radio"
         minSdk = 24
         targetSdk = 36
-        versionCode = 22
-        versionName = "1.0.4"
+        versionCode = 23
+        versionName = "1.0.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -71,4 +71,6 @@ dependencies {
     implementation("com.github.bumptech.glide:glide:5.0.7")
     implementation("androidx.preference:preference:1.2.1")
     implementation("androidx.preference:preference-ktx:1.2.1")
+    implementation("com.google.android.gms:play-services-ads:25.2.0")
+    implementation("com.google.android.ump:user-messaging-platform:4.0.0")
 }

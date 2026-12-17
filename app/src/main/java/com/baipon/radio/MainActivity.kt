@@ -1,901 +1,264 @@
+
 package com.baipon.radio
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.res.Configuration
-import android.graphics.Bitmap
-import android.graphics.Color
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.os.Build
-import android.net.Uri
 import android.os.Bundle
-import android.util.Log
-import android.view.View
-import android.view.WindowManager
-import android.webkit.*
-import android.widget.PopupMenu
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Toast
-import androidx.activity.OnBackPressedCallback
-import androidx.appcompat.app.AlertDialog
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
-import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
-import androidx.media3.common.MediaItem
-import androidx.media3.common.MediaMetadata
+import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
-import com.google.android.material.floatingactionbutton.FloatingActionButton
+import androidx.preference.PreferenceManager
+import com.baipon.radio.ui.theme.BaipinRadioTheme
+import com.baipon.radio.ui.theme.radioAccent
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.common.util.concurrent.ListenableFuture
-import kotlinx.coroutines.*
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ExecutionException
-import android.widget.ProgressBar
-import androidx.media3.session.SessionCommand
-import androidx.preference.PreferenceManager
 
-@OptIn(UnstableApi::class)
+internal data class RadioPlayback(
+    val url: String? = null,
+    val name: String = "",
+    val logo: String = "",
+    val state: RadioPlaybackState = RadioPlaybackState.PAUSED
+)
+
+@UnstableApi
 class MainActivity : AppCompatActivity() {
-
-    private lateinit var myWebView: WebView
-    // 声明进度条
-    private lateinit var loadingSpinner: ProgressBar
-    private val webUrl = "https://radio.baipon.com/"
-    private val updateJsonUrl = "https://radio.baipon.com/android.json"
-
-    // Media3 Controller
-    private var mediaController: MediaController? = null
-    private lateinit var controllerFuture: ListenableFuture<MediaController>
-    private var mediaControllerInitialized = false
-    private val mainScope = MainScope()
-    private var webPlayerReady = false
-    private var stationLoadJob: Job? = null
-    private var playWhenStationReady = true
-
-    // MDUI 风格错误页面
-    private fun getErrorHtmlContent(): String {
-        return """
-        <!DOCTYPE html>
-        <html class="mdui-theme-auto">
-        <head>
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <style>
-                :root { --mdui-color-primary: rgb(103, 80, 164); }
-                body { font-family: sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; background-color: #f3edf7; }
-                .mdui-card { background: white; border-radius: 28px; padding: 32px; text-align: center; max-width: 280px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); }
-                .icon { font-size: 48px; margin-bottom: 16px; }
-                h1 { font-size: 24px; margin: 0 0 12px 0; color: #1C1B1F; font-weight: 400; }
-                p { font-size: 14px; color: #49454F; margin-bottom: 24px; line-height: 1.5; }
-                .mdui-btn { background: var(--mdui-color-primary); color: white; border: none; padding: 12px 24px; border-radius: 20px; font-weight: 500; cursor: pointer; transition: opacity 0.2s; }
-                .mdui-btn:active { opacity: 0.8; }
-            </style>
-        </head>
-        <body>
-            <div class="mdui-card">
-                <div class="icon">📻</div>
-                <h1>${getString(R.string.signal_lost)}</h1>
-                <p>${getString(R.string.error_message)}</p>
-                <button class="mdui-btn" onclick="Android.retry()">${getString(R.string.retry)}</button>
-            </div>
-        </body>
-        </html>
-    """.trimIndent()
-    }
-
-    private fun getProxiedUrl(originalUrl: String): String {
-        val prefs = PreferenceManager.getDefaultSharedPreferences(this)
-        if (prefs.getBoolean("use_media_proxy", false) && originalUrl.startsWith("http")) {
-            return "https://radio.baipon.com/api/proxy?url=${java.net.URLEncoder.encode(originalUrl, "UTF-8")}"
-        }
-        return originalUrl
-    }
-
-    // 网页与原生交互桥接
-    inner class WebAppInterface {
-        @JavascriptInterface
-        fun retry() {
-            runOnUiThread { myWebView.loadUrl(webUrl) }
-        }
-
-
-        @JavascriptInterface
-        fun playStream(streamUrl: String, stationName: String, logoUrl: String = "") {
-            Log.d("BaiponBridge", "playStream 被调用: $stationName - $streamUrl - Logo: $logoUrl")
-            val finalUrl = getProxiedUrl(streamUrl)
-
-
-            mainScope.launch {
-                stationLoadJob?.cancel()
-                playWhenStationReady = true
-                stationLoadJob = launch stationLoad@{
-                    val controller = awaitMediaController() ?: return@stationLoad
-                    val metadataBuilder = MediaMetadata.Builder()
-                        .setTitle(stationName)
-                        .setArtist(getString(R.string.app_name))
-
-                    if (logoUrl.isNotEmpty() && logoUrl.startsWith("http")) {
-                        try {
-                            val bitmap = withContext(Dispatchers.IO) {
-                                val url = URL(logoUrl)
-                                val connection = url.openConnection()
-                                connection.connectTimeout = 5000
-                                connection.readTimeout = 5000
-                                connection.getInputStream().use(android.graphics.BitmapFactory::decodeStream)
-                            }
-                            if (bitmap != null) {
-                                metadataBuilder.setArtworkData(bitmap.toByteArray(), 1)
-                            }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            Log.d("BaiponBridge", "加载 Logo 失败: ${e.message}")
-                        }
-                    }
-
-                    val metadata = metadataBuilder.build()
-
-                    // --- 2. 核心修改：动态判定 MediaItem 类型 ---
-                    val mediaItemBuilder = MediaItem.Builder()
-                        .setUri(finalUrl)
-                        .setMediaId(streamUrl)
-                        .setMediaMetadata(metadata)
-
-                    // 判定逻辑：如果是 m3u8 或是你特定的 API 地址（可能隐藏了后缀），强制指定 HLS
-                    if (finalUrl.contains(".m3u8", ignoreCase = true) ||
-                        finalUrl.contains("type=hls", ignoreCase = true)
-                    ) {
-
-                        mediaItemBuilder.setMimeType(androidx.media3.common.MimeTypes.APPLICATION_M3U8)
-                        Log.d("BaiponBridge", "检测为 HLS 协议，已设置 MimeType")
-                    }else {
-                        // 对于普通的 .aac 或其他直链，不设置 MimeType
-                        // ExoPlayer 会自动通过 ProgressiveMediaSource 进行嗅探解析
-                        Log.d("BaiponBridge", "检测为普通音频流，由系统自动识别")
-                    }
-
-                    val mediaItem = mediaItemBuilder.build()
-
-                    // --- 3. 执行播放 (建议先 stop 确保状态干净) ---
-                    ensureActive()
-                    controller.setMediaItem(mediaItem)
-                    controller.playWhenReady = playWhenStationReady
-                    controller.prepare()
-
-                    Log.d("BaiponBridge", "播放指令已发送 - 名称: $stationName")
-                }
-            }
-        }
-
-
-        @JavascriptInterface
-        fun onStationChanged(stationName: String, stationUrl: String, logoUrl: String = "") {
-            Log.d("BaiponBridge", "onStationChanged 被调用: $stationName")
-            playStream(stationUrl, stationName, logoUrl)
-        }
-
-        @JavascriptInterface
-        fun toggleStream() {
-            mainScope.launch {
-                if (stationLoadJob?.isActive == true) {
-                    playWhenStationReady = !playWhenStationReady
-                    return@launch
-                }
-                val controller = mediaController ?: return@launch
-                if (controller.currentMediaItem == null) return@launch
-                if (controller.playWhenReady && controller.playbackState in listOf(Player.STATE_BUFFERING, Player.STATE_READY)) {
-                    controller.pause()
-                } else {
-                    if (controller.playbackState == Player.STATE_IDLE) controller.prepare()
-                    controller.play()
-                }
-            }
-        }
-    }
-
-    private fun Bitmap.toByteArray(): ByteArray {
-        val stream = java.io.ByteArrayOutputStream()
-        this.compress(Bitmap.CompressFormat.PNG, 100, stream)
-        return stream.toByteArray()
-    }
-
-    private suspend fun awaitMediaController(): MediaController? {
-        mediaController?.let { return it }
-        connectMediaController()
-        val future = controllerFuture
-        return suspendCancellableCoroutine { continuation ->
-            future.addListener({
-                val controller = runCatching { future.get() }.getOrNull()
-                continuation.resumeWith(Result.success(controller))
-            }, ContextCompat.getMainExecutor(this))
-        }
-    }
-
-    private fun requestNotificationPermission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED) {
-
-                AlertDialog.Builder(this)
-                    .setTitle(getString(R.string.notification_permission_title))
-                    .setMessage(getString(R.string.notification_permission_message))
-                    .setPositiveButton(getString(R.string.go_grant)) { _, _ ->
-                        requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1001)
-                    }
-                    .setNegativeButton(getString(R.string.cancel), null)
-                    .show()
-            }
-        }
-    }
+    private lateinit var library: RadioLibrary
+    private lateinit var radioAds: RadioAds
+    private var controllerFuture: ListenableFuture<MediaController>? = null
+    private var controller: MediaController? = null
+    private var pendingStation: Station? = null
+    private var stationGrid by mutableStateOf(false)
+    private var customAccent by mutableStateOf<Int?>(null)
+    private var playback by mutableStateOf(RadioPlayback())
+    private var migrationView: WebView? = null
+    private val updateJsonUrl = "${RADIO_HOME}android.json"
 
     override fun attachBaseContext(newBase: Context) {
-        // 获取保存的语言，如果没有则使用系统语言
-        var savedLanguage = LocaleHelper.getSavedLanguage(newBase)
-        if (savedLanguage == null || savedLanguage.isEmpty()) {
-            // 首次启动，获取系统语言并保存
-            savedLanguage = LocaleHelper.getCurrentLanguage(newBase)
-            LocaleHelper.saveLanguage(newBase, savedLanguage)
-        }
-        super.attachBaseContext(LocaleHelper.setLocale(newBase, savedLanguage))
+        val language = LocaleHelper.getSavedLanguage(newBase)
+            ?: LocaleHelper.getCurrentLanguage(newBase).also { LocaleHelper.saveLanguage(newBase, it) }
+        super.attachBaseContext(LocaleHelper.setLocale(newBase, language))
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        // 【修复1】使用新的 Edge-to-Edge API 替代弃用的 setStatusBarColor
-        setupEdgeToEdge()
-
-        setContentView(R.layout.activity_main)
-
-        // 【修复2】正确处理窗口边衬区，避免 Android 15 闪退
-        setupWindowInsets()
-
-        setupWebView()
-
-        if (savedInstanceState != null) {
-            myWebView.restoreState(savedInstanceState)
+        enableEdgeToEdge()
+        library = RadioLibrary(this)
+        radioAds = RadioAds(this)
+        readDisplayPreferences()
+        setContent {
+            var fullScreen by rememberSaveable { mutableStateOf(false) }
+            val dark = when (library.theme) {
+                "dark" -> true
+                "light" -> false
+                else -> isSystemInDarkTheme()
+            }
+            SideEffect {
+                WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = !dark && !fullScreen
+                    isAppearanceLightNavigationBars = !dark && !fullScreen
+                }
+            }
+            BaipinRadioTheme(darkTheme = dark, customAccent = customAccent) {
+                RadioScreen(library, playback, dark, stationGrid, fullScreen, ::selectStation, ::togglePlayback,
+                    onFullScreenChange = { fullScreen = it },
+                    onSettings = { startActivity(Intent(this, SettingsActivity::class.java)) },
+                    onCheckUpdate = { checkUpdate(isManual = true) },
+                    radioAds = radioAds)
+            }
         }
-
-        findViewById<FloatingActionButton>(R.id.fab_settings).setOnClickListener { view ->
-            showFabMenu(view)
+        lifecycleScope.launch {
+            library.load()
+            if (!library.migrated) migrateWebStorage()
+            library.refresh()
         }
-
-        setupBackNavigation()
-        checkUpdate(isManual = false)
-        requestNotificationPermission()
-
-        startPlaybackService()
-
-        if (intent?.getBooleanExtra("reload_webview", false) == true) {
-            myWebView.reload()
-            intent.removeExtra("reload_webview")
-        }
-    }
-
-    /**
-     * 【修复1】使用新的 Edge-to-Edge API 替代弃用的 setStatusBarColor
-     */
-    private fun setupEdgeToEdge() {
-        // 启用 Edge-to-Edge 显示
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-
-        // 适配图标颜色
-        val insetsController = WindowInsetsControllerCompat(window, window.decorView)
-        val isNightMode = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-        insetsController.isAppearanceLightStatusBars = !isNightMode
-        insetsController.isAppearanceLightNavigationBars = !isNightMode
-    }
-
-    /**
-     * 【修复2】正确处理窗口边衬区，避免 Android 15 闪退
-     */
-    private fun setupWindowInsets() {
-        ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.webview)) { view, insets ->
-            val systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            view.setPadding(
-                systemBars.left,
-                systemBars.top,
-                systemBars.right,
-                systemBars.bottom
-            )
-            insets
-        }
-    }
-
-    private fun startPlaybackService() {
-        val intent = Intent(this, PlaybackService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent)
-        } else {
-            startService(intent)
-        }
+        if (savedInstanceState == null) checkUpdate(isManual = false)
+        radioAds.updateConsent()
     }
 
     override fun onStart() {
         super.onStart()
-        connectMediaController()
-        syncWebPlayback()
-    }
-
-    private fun connectMediaController() {
-        if (mediaControllerInitialized || mediaController != null) {
-            return
-        }
-
-        mediaControllerInitialized = true
-        val sessionToken = SessionToken(this, ComponentName(this, PlaybackService::class.java))
-        controllerFuture = MediaController.Builder(this, sessionToken).buildAsync()
-
-        controllerFuture.addListener({
-            try {
-                mediaController = controllerFuture.get()
-                Log.d("BaiponBridge", "MediaController 连接成功")
-
-                mediaController?.addListener(object : Player.Listener {
-                    override fun onEvents(player: Player, events: Player.Events) {
-                        if (events.containsAny(
-                                Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_PLAYBACK_STATE_CHANGED,
-                                Player.EVENT_PLAY_WHEN_READY_CHANGED, Player.EVENT_IS_PLAYING_CHANGED
-                            )
-                        ) {
-                            syncWebPlayback()
-                        }
-                    }
-                })
-                syncWebPlayback()
-
-            } catch (e: ExecutionException) {
-                Log.e("BaiponBridge", "MediaController 连接失败", e)
-                mediaControllerInitialized = false
-            } catch (e: java.util.concurrent.CancellationException) {
-                Log.w("BaiponBridge", "MediaController 任务被取消")
-                mediaControllerInitialized = false
-            }
-        }, ContextCompat.getMainExecutor(this))
-    }
-
-    private fun syncWebPlayback() {
-        if (!webPlayerReady) return
-        val controller = mediaController ?: return
-        val item = controller.currentMediaItem ?: return
-        val url = item.mediaId.takeUnless { it == MediaItem.DEFAULT_MEDIA_ID }
-            ?: item.localConfiguration?.uri?.toString() ?: return
-        val name = item.mediaMetadata.title?.toString().orEmpty()
-        val state = when {
-            controller.isPlaying -> "playing"
-            controller.playWhenReady && controller.playbackState == Player.STATE_BUFFERING -> "buffering"
-            else -> "paused"
-        }
-        val (status, icon) = when (state) {
-            "playing" -> getString(R.string.status_playing) to "pause"
-            "buffering" -> getString(R.string.status_buffering) to "pause"
-            else -> getString(R.string.status_paused) to "play_arrow"
-        }
-        val quotedStatus = JSONObject.quote(status)
-        myWebView.evaluateJavascript("""
-            (function() {
-                if (typeof window.syncNativePlayback === 'function') {
-                    window.syncNativePlayback('$state', ${JSONObject.quote(url)}, ${JSONObject.quote(name)}, $quotedStatus);
-                    return;
-                }
-                var status = document.getElementById('play-status');
-                if (status) status.textContent = $quotedStatus;
-                var button = document.getElementById('master-play-btn');
-                if (button) button.icon = '$icon';
-                var wave = document.getElementById('playing-anim');
-                if (wave) wave.style.display = '${if (state == "playing") "flex" else "none"}';
-            })();
-        """.trimIndent(), null)
-    }
-
-    @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
-    private fun setupWebView() {
-        myWebView = findViewById(R.id.webview)
-        // 绑定进度条组件
-        loadingSpinner = findViewById(R.id.loading_spinner)
-        myWebView.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            allowFileAccess = true
-            allowContentAccess = true
-            mediaPlaybackRequiresUserGesture = false
-            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-            cacheMode = WebSettings.LOAD_DEFAULT
-        }
-
-        myWebView.addJavascriptInterface(WebAppInterface(), "AndroidBridge")
-        myWebView.webChromeClient = object : WebChromeClient() {
-            override fun onJsAlert(
-                view: WebView?,
-                url: String?,
-                message: String?,
-                result: JsResult?
-            ): Boolean {
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle(getString(R.string.app_name))
-                    .setMessage(message)
-                    .setPositiveButton(getString(R.string.ok)) { _, _ -> result?.confirm() }
-                    .setCancelable(false)
-                    .show()
-                return true
-            }
-
-            override fun onJsConfirm(
-                view: WebView?,
-                url: String?,
-                message: String?,
-                result: JsResult?
-            ): Boolean {
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle(getString(R.string.app_name))
-                    .setMessage(message)
-                    .setPositiveButton(getString(R.string.ok)) { _, _ -> result?.confirm() }
-                    .setNegativeButton(getString(R.string.cancel)) { _, _ -> result?.cancel() }
-                    .show()
-                return true
-            }
-
-            override fun onJsPrompt(
-                view: WebView?,
-                url: String?,
-                message: String?,
-                defaultValue: String?,
-                result: JsPromptResult?
-            ): Boolean {
-                val input = android.widget.EditText(this@MainActivity)
-                input.setText(defaultValue)
-
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle(getString(R.string.app_name))
-                    .setMessage(message)
-                    .setView(input)
-                    .setPositiveButton(getString(R.string.ok)) { _, _ ->
-                        result?.confirm(input.text.toString())
-                    }
-                    .setNegativeButton(getString(R.string.cancel)) { _, _ ->
-                        result?.cancel()
-                    }
-                    .show()
-                return true
-            }
-        }
-
-        myWebView.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val url = request?.url.toString()
-                return if (url.contains("radio.baipon.com")) {
-                    false
-                } else {
-                    try {
-                        startActivity(Intent(Intent.ACTION_VIEW, request?.url))
-                    } catch (_: Exception) {
-                        Toast.makeText(this@MainActivity, getString(R.string.cannot_open_link), Toast.LENGTH_SHORT).show()
-                    }
-                    true
-                }
-            }
-
-            override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
-                if (request?.isForMainFrame == true) {
-                    // 【新增】发生错误时，隐藏加载圈
-                    loadingSpinner.visibility = View.GONE
-                    myWebView.loadDataWithBaseURL(null, getErrorHtmlContent(), "text/html", "UTF-8", null)
-                }
-            }
-
-            // 【新增】网页开始加载时，显示加载圈
-            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                super.onPageStarted(view, url, favicon)
-                webPlayerReady = false
-                loadingSpinner.visibility = View.VISIBLE
-            }
-
-
-            override fun onPageFinished(view: WebView?, url: String?) {
-                // 【新增】网页加载完成时，隐藏加载圈
-                loadingSpinner.visibility = View.GONE
-                val currentLanguage = LocaleHelper.getCurrentLanguage(this@MainActivity)
-                val script = """
-                                (function() {
-                console.log('Baipon Radio Bridge injecting...');
-                
-                // 设置当前语言
-                window.appLanguage = '$currentLanguage';
-                console.log('App 语言: ' + window.appLanguage);
-                
-                // ========== 隐藏网页中的语言切换按钮（因为 App 已有语言设置）==========
-                var langSelector = document.getElementById('language-selector');
-                if (langSelector) {
-                    langSelector.style.display = 'none';
-                    console.log('已隐藏网页中的语言切换按钮');
-                }
-                
-                // 通过 CSS 隐藏语言选择器
-                var style2 = document.createElement('style');
-                style2.textContent = `
-                    #language-selector,
-                    #language-switch-btn,
-                    .language-selector {
-                        display: none !important;
-                    }
-                `;
-                document.head.appendChild(style2);
-                
-                // ========== 1. 隐藏导航栏右侧的管理按钮（但保留搜索按钮）==========
-                var navRightButtons = document.querySelector('.nav-content > div:last-child');
-                if (navRightButtons) {
-                    var buttons = navRightButtons.querySelectorAll('mdui-button-icon');
-                    buttons.forEach(function(btn) {
-                        var iconName = btn.getAttribute('icon');
-                        if (iconName !== 'search') {
-                            btn.style.display = 'none';
-                            console.log('已隐藏按钮: ' + iconName);
-                        } else {
-                            console.log('保留搜索按钮');
-                        }
-                    });
-                    
-                    var otherBtns = navRightButtons.querySelectorAll('button:not(mdui-button-icon)');
-                    otherBtns.forEach(function(btn) {
-                        btn.style.display = 'none';
-                    });
-                    
-                    console.log('导航栏右侧按钮处理完成（保留搜索按钮）');
-                }
-                
-                // ========== 2. 隐藏音量控件 ==========
-                var volumeBox = document.querySelector('.volume-box');
-                if (volumeBox) {
-                    volumeBox.style.display = 'none';
-                    console.log('已隐藏音量控件');
-                }
-                
-                // ========== 3. 修复播放器布局 ==========
-                var playerCard = document.querySelector('.player-card');
-                if (playerCard) {
-                    playerCard.style.flexWrap = 'wrap';
-                    playerCard.style.gap = '10px';
-                    playerCard.style.display = 'flex';
-                    playerCard.style.alignItems = 'center';
-                }
-                
-                var titleContainer = document.querySelector('.player-card > div:first-of-type + div');
-                if (titleContainer) {
-                    titleContainer.style.flex = '1';
-                    titleContainer.style.minWidth = '100px';
-                }
-                
-                var currentNameSpan = document.getElementById('current-name');
-                if (currentNameSpan) {
-                    currentNameSpan.style.whiteSpace = 'normal';
-                    currentNameSpan.style.wordBreak = 'break-word';
-                    currentNameSpan.style.fontSize = '1rem';
-                }
-                
-                // ========== 4. 添加 CSS 强制规则 ==========
-                var style = document.createElement('style');
-                style.textContent = `
-                    #fav-btn-main {
-                        display: inline-flex !important;
-                        visibility: visible !important;
-                        opacity: 1 !important;
-                        pointer-events: auto !important;
-                    }
-                    .player-card #fav-btn-main {
-                        display: inline-flex !important;
-                    }
-                `;
-                document.head.appendChild(style);
-                
-                // Media3 owns playback in the Android app.
-                var masterBtn = document.getElementById('master-play-btn');
-                if (masterBtn) {
-                    masterBtn.onclick = function(e) {
-                        e.preventDefault();
-                        window.AndroidBridge.toggleStream();
-                    };
-                }
-
-                // ========== 9. 确保收藏按钮可见 ==========
-                function ensureFavoriteButtonVisible() {
-                    var favBtn = document.getElementById('fav-btn-main');
-                    if (favBtn) {
-                        favBtn.style.display = 'inline-flex';
-                        favBtn.style.visibility = 'visible';
-                        favBtn.style.opacity = '1';
-                        return true;
-                    }
-                    return false;
-                }
-                
-                // ========== 10. 暴露全局方法 ==========
-                window.showAddStationDialog = function() {
-                    var addBtn = document.getElementById('open-add');
-                    if (addBtn) addBtn.click();
-                };
-                
-                window.refreshStations = function() {
-                    var refreshBtn = document.getElementById('refresh');
-                    if (refreshBtn) refreshBtn.click();
-                };
-                
-                window.toggleTheme = function() {
-                    console.log('切换主题（不刷新页面）');
-                    
-                    var isDark = document.body.classList.contains('mdui-theme-dark');
-                    
-                    if (isDark) {
-                        document.body.classList.remove('mdui-theme-dark');
-                        localStorage.setItem('bp_theme_mode', 'light');
-                        console.log('切换到浅色模式');
-                    } else {
-                        document.body.classList.add('mdui-theme-dark');
-                        localStorage.setItem('bp_theme_mode', 'dark');
-                        console.log('切换到深色模式');
-                    }
-                    
-                    var themeBtn = document.getElementById('theme-toggle');
-                    if (themeBtn) {
-                        themeBtn.icon = document.body.classList.contains('mdui-theme-dark') ? 'light_mode' : 'dark_mode';
-                    }
-                };
-                
-                window.showAdminMode = function() {
-                    var adminBtn = document.getElementById('toggle-admin');
-                    if (adminBtn) adminBtn.click();
-                };
-                
-                // ========== 11. 初始化 ==========
-                setTimeout(function() {
-                    try {
-                        ensureFavoriteButtonVisible();
-                        console.log('Bridge 注入完成');
-                    } catch(e) {
-                        console.error('初始化失败:', e);
-                    }
-                }, 500);
-                
-                var observer = new MutationObserver(function(mutations) {
-                    mutations.forEach(function(mutation) {
-                        if (mutation.type === 'childList' || mutation.type === 'attributes') {
-                            var favBtn = document.getElementById('fav-btn-main');
-                            if (favBtn && (favBtn.style.display === 'none' || getComputedStyle(favBtn).display === 'none')) {
-                                favBtn.style.display = 'inline-flex';
-                                console.log('检测到收藏按钮被隐藏，已恢复');
-                            }
-                        }
-                    });
-                });
-                
-                observer.observe(document.body, {
-                    childList: true,
-                    subtree: true,
-                    attributes: true,
-                    attributeFilter: ['style', 'class']
-                });
-                
-                // ========== 12. 禁用网页原生音频 ==========
-                var audioElement = document.getElementById('audio-player');
-                if (audioElement) {
-                    var newAudio = audioElement.cloneNode(true);
-                    audioElement.parentNode.replaceChild(newAudio, audioElement);
-                    audioElement = newAudio;
-                    
-                    audioElement.play = function() {
-                        console.log('网页播放已被禁用，使用 Android 播放器');
-                        return Promise.resolve();
-                    };
-                    audioElement.pause = function() {
-                        console.log('网页暂停已被禁用，使用 Android 播放器');
-                    };
-                    audioElement.load = function() {};
-                    audioElement.src = '';
-                    
-                    console.log('网页 audio 元素已被禁用');
-                }
-
-                if (window.loadSource) {
-                    window.loadSource = function(url, isM3U8) {
-                        console.log('loadSource 被拦截，使用 Android 播放器播放: ' + url);
-                    };
-                }
-
-                if (window.audio && window.audio.onerror) {
-                    window.audio.onerror = null;
-                }
-                
-            })();
-    """.trimIndent()
-
-                view?.evaluateJavascript(script, null)
-                webPlayerReady = view != null && Uri.parse(url.orEmpty()).host == Uri.parse(webUrl).host
-                syncWebPlayback()
-            }
-        }
-
-        // 【修复3】加载 WebView 时传递当前语言
-        loadWebViewWithLanguage()
-    }
-
-    /**
-     * 【修复3】根据当前语言加载 WebView
-     */
-    private fun loadWebViewWithLanguage() {
-        val currentLanguage = LocaleHelper.getCurrentLanguage(this)
-        val urlWithLang = if (webUrl.contains("?")) {
-            "$webUrl&lang=$currentLanguage"
-        } else {
-            "$webUrl?lang=$currentLanguage"
-        }
-        myWebView.loadUrl(urlWithLang)
-    }
-
-    /**
-     * 【修复3】配置变化时（如语言改变）重新加载
-     */
-    override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
-
-        // 语言可能已改变，重新加载 WebView
-        loadWebViewWithLanguage()
-
-        // 更新状态栏图标颜色（日夜模式切换时）
-        val insetsController = WindowInsetsControllerCompat(window, window.decorView)
-        val isNightMode = (newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-        insetsController.isAppearanceLightStatusBars = !isNightMode
-    }
-
-    private fun setAppCacheEnabled(bool: Boolean) {}
-
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        myWebView.saveState(outState)
-    }
-
-    private fun isNetworkAvailable(): Boolean {
-        return try {
-            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val network = cm.activeNetwork ?: return false
-            val cap = cm.getNetworkCapabilities(network) ?: return false
-            cap.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                    cap.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    private fun setupBackNavigation() {
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                if (myWebView.canGoBack()) {
-                    myWebView.goBack()
-                } else {
-                    isEnabled = false
-                    onBackPressedDispatcher.onBackPressed()
-                }
-            }
-        })
-    }
-
-    private var isAdminMode = false
-
-    private fun showFabMenu(anchorView: View) {
-        val popupMenu = PopupMenu(this, anchorView)
-
-        popupMenu.menuInflater.inflate(R.menu.fab_menu, popupMenu.menu)
-
-        val menu = popupMenu.menu
-
-        menu.findItem(R.id.menu_exit_admin).isVisible = isAdminMode
-        menu.findItem(R.id.menu_admin).isVisible = !isAdminMode
-
-        menu.findItem(R.id.menu_add_station).title = getString(R.string.add_station)
-        menu.findItem(R.id.menu_refresh).title = getString(R.string.refresh_station)
-        menu.findItem(R.id.menu_admin).title = getString(R.string.edit_mode)
-        menu.findItem(R.id.menu_exit_admin).title = getString(R.string.exit_edit)
-        menu.findItem(R.id.menu_settings).title = getString(R.string.settings)
-
-        val isDarkTheme = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-        val themeItem = menu.findItem(R.id.menu_theme)
-        if (isDarkTheme) {
-            themeItem.title = getString(R.string.light_mode)
-        } else {
-            themeItem.title = getString(R.string.dark_mode)
-        }
-
-        try {
-            val field = PopupMenu::class.java.getDeclaredField("mPopup")
-            field.isAccessible = true
-            val menuPopupHelper = field.get(popupMenu)
-            val setForceShowIcon = menuPopupHelper.javaClass.getDeclaredMethod("setForceShowIcon", Boolean::class.java)
-            setForceShowIcon.invoke(menuPopupHelper, true)
-        } catch (e: Exception) {
-            Log.e("BaiponBridge", "Set Icon Failed", e)
-        }
-
-        popupMenu.setOnMenuItemClickListener { menuItem ->
-            when (menuItem.itemId) {
-                R.id.menu_add_station -> {
-                    myWebView.evaluateJavascript("javascript:window.showAddStationDialog()", null)
-                    true
-                }
-                R.id.menu_refresh -> {
-                    myWebView.evaluateJavascript("javascript:window.refreshStations()", null)
-                    true
-                }
-                R.id.menu_theme -> {
-                    myWebView.evaluateJavascript("javascript:window.toggleTheme()", null)
-                    true
-                }
-                R.id.menu_admin -> {
-                    isAdminMode = true
-                    myWebView.evaluateJavascript("javascript:window.showAdminMode()", null)
-                    Toast.makeText(this, getString(R.string.edit_mode), Toast.LENGTH_SHORT).show()
-                    true
-                }
-                R.id.menu_exit_admin -> {
-                    isAdminMode = false
-                    myWebView.evaluateJavascript("javascript:window.showAdminMode()", null)
-                    Toast.makeText(this, getString(R.string.exit_edit), Toast.LENGTH_SHORT).show()
-                    true
-                }
-                R.id.menu_settings -> {
-                    startActivity(Intent(this, SettingsActivity::class.java))
-                    true
-                }
-                else -> false
-            }
-        }
-        popupMenu.show()
-    }
-
-    override fun onNewIntent(intent: Intent?) {
-        super.onNewIntent(intent)
-        if (intent?.getBooleanExtra("check_update", false) == true) {
-            checkUpdate(isManual = true)
-        }
+        connectPlayer()
     }
 
     override fun onResume() {
         super.onResume()
-        myWebView.onResume()
-        // myWebView.resumeTimers()
+        readDisplayPreferences()
+    }
 
-        if (intent?.getBooleanExtra("check_update", false) == true) {
-            intent.removeExtra("check_update")
-            checkUpdate(isManual = true)
+    private fun readDisplayPreferences() {
+        val prefs = PreferenceManager.getDefaultSharedPreferences(this)
+        stationGrid = prefs.getBoolean(STATION_GRID_PREF, false)
+        customAccent = prefs.radioAccent()
+    }
+
+    private fun connectPlayer() {
+        if (controllerFuture != null) return
+        val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
+        val future = MediaController.Builder(this, token)
+            .setListener(object : MediaController.Listener {
+                override fun onExtrasChanged(controller: MediaController, extras: Bundle) {
+                    syncPlayback(controller)
+                }
+                override fun onDisconnected(controller: MediaController) {
+                    if (this@MainActivity.controller !== controller) return
+                    this@MainActivity.controller = null
+                    controllerFuture = null
+                    playback = RadioPlayback()
+                }
+            }).buildAsync()
+        controllerFuture = future
+        future.addListener({
+            if (isDestroyed || controllerFuture !== future) return@addListener
+            try {
+                val connected = future.get()
+                controller = connected
+                connected.addListener(object : Player.Listener {
+                    override fun onEvents(player: Player, events: Player.Events) {
+                        syncPlayback(connected)
+                    }
+                })
+                syncPlayback(connected)
+                pendingStation?.let(::selectStation)
+            } catch (_: ExecutionException) {
+                controllerFuture = null
+                pendingStation = null
+                playback = playback.copy(state = RadioPlaybackState.UNAVAILABLE)
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun syncPlayback(active: MediaController) {
+        val item = active.currentMediaItem
+        if (item == null) {
+            if (pendingStation == null) playback = RadioPlayback()
+            return
+        }
+        playback = RadioPlayback(item.mediaId, active.mediaMetadata.title?.toString().orEmpty(),
+            active.mediaMetadata.artworkUri?.toString().orEmpty(),
+            radioPlaybackState(active, active.sessionExtras))
+    }
+
+    private fun selectStation(station: Station) {
+        val active = controller
+        if (active == null) {
+            pendingStation = station
+            playback = RadioPlayback(station.url, station.name, station.logo, RadioPlaybackState.RECONNECTING)
+            connectPlayer()
+            return
+        }
+        pendingStation = null
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+            !getPreferences(MODE_PRIVATE).getBoolean("asked_notifications", false)) {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("asked_notifications", true).apply()
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+        active.sendCustomCommand(PlaybackService.playCommand, Bundle().apply {
+            putString("station", station.toJson().toString())
+        })
+    }
+
+    private fun togglePlayback() {
+        val active = controller
+        if (active == null && pendingStation != null) {
+            pendingStation = null
+            playback = playback.copy(state = RadioPlaybackState.PAUSED)
+            return
+        }
+        val selected = playback.url ?: return
+        if (playback.state.canPause && active != null) {
+            active.pause()
+        } else if (playback.state == RadioPlaybackState.UNAVAILABLE || active?.currentMediaItem == null) {
+            selectStation(library.stations.firstOrNull { it.url == selected }
+                ?: Station(playback.name, selected, logo = playback.logo))
+        } else {
+            if (active.playbackState == Player.STATE_IDLE) active.prepare()
+            active.play()
         }
     }
 
-    override fun onPause() {
-        super.onPause()
-        myWebView.onPause()
-        // myWebView.pauseTimers()
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun migrateWebStorage() {
+        val address = "${RADIO_HOME}android-native-storage-migration"
+        val view = runCatching { WebView(this) }.getOrNull() ?: return
+        migrationView = view
+        view.settings.javaScriptEnabled = true
+        view.settings.domStorageEnabled = true
+        view.settings.allowFileAccess = false
+        view.settings.allowContentAccess = false
+        view.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
+                val html = if (request.isForMainFrame) "<!doctype html><title></title>" else ""
+                return WebResourceResponse("text/html", "UTF-8", html.byteInputStream())
+            }
+
+            override fun onPageFinished(view: WebView, url: String) {
+                if (url != address || migrationView !== view) return
+                view.evaluateJavascript("""
+                    (() => {
+                        const read = key => {
+                            try { return JSON.parse(localStorage.getItem('bp_radios_' + key) || '[]'); }
+                            catch { return []; }
+                        };
+                        return {custom: read('custom'), favorites: read('favs'), deleted: read('deleted'),
+                            order: read('sort_order'), theme: localStorage.getItem('bp_theme_mode') || ''};
+                    })()
+                """.trimIndent()) { value ->
+                    if (migrationView !== view) return@evaluateJavascript
+                    runCatching { JSONObject(value) }.getOrNull()?.let(library::migrate)
+                    releaseMigration()
+                }
+            }
+        }
+        view.loadUrl(address)
     }
 
-    private fun getAppVersionName(): String = try {
-        packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0"
-    } catch (_: PackageManager.NameNotFoundException) {
-        "1.0"
+    private fun releaseMigration() {
+        migrationView?.destroy()
+        migrationView = null
     }
 
-    private fun showAboutDialog() {
-        AlertDialog.Builder(this)
-            .setTitle(getString(R.string.about_title))
-            .setMessage(getString(R.string.about_message, getAppVersionName()))
-            .setPositiveButton(getString(R.string.ok), null)
-            .show()
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.getBooleanExtra("check_update", false)) checkUpdate(isManual = true)
+    }
+
+    override fun onDestroy() {
+        radioAds.dispose()
+        releaseMigration()
+        controllerFuture?.let(MediaController::releaseFuture)
+        controllerFuture = null
+        controller = null
+        super.onDestroy()
     }
 
     private fun checkUpdate(isManual: Boolean) {
@@ -910,7 +273,8 @@ class MainActivity : AppCompatActivity() {
             try {
                 val connection = URL(updateJsonUrl).openConnection() as HttpURLConnection
                 connection.connectTimeout = 5000
-                val data = connection.inputStream.bufferedReader().readText()
+                connection.readTimeout = 5000
+                val data = try { connection.inputStream.bufferedReader().use { it.readText() } } finally { connection.disconnect() }
                 val json = JSONObject(data)
                 val serverCode = json.getLong("versionCode")
                 val serverName = json.getString("versionName")
@@ -920,6 +284,7 @@ class MainActivity : AppCompatActivity() {
                 val updateLog = getUpdateLogByLanguage(json)
 
                 runOnUiThread {
+                    if (isDestroyed || isFinishing) return@runOnUiThread
                     if (serverCode > currentCode) {
                         showUpdateDialog(serverName, updateLog, downloadUrl)
                     } else if (isManual) {
@@ -966,7 +331,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showUpdateDialog(newName: String, log: String, url: String) {
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle(getString(R.string.new_version_found) + ": $newName")
             .setMessage(log)
             .setPositiveButton(getString(R.string.download_now)) { _, _ ->
@@ -980,17 +345,4 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    override fun onDestroy() {
-        mainScope.cancel()
-        super.onDestroy()
-        mediaController = null
-        mediaControllerInitialized = false
-        try {
-            if (::controllerFuture.isInitialized) {
-                MediaController.releaseFuture(controllerFuture)
-            }
-        } catch (e: Exception) {
-            Log.w("BaiponBridge", "销毁时释放失败", e)
-        }
-    }
 }
